@@ -686,19 +686,31 @@ def compute_moving_averages(prices: pd.DataFrame) -> pd.DataFrame:
 
 
 def read_local_prices(
-    ticker: str, signal_date: date, files: tuple[LocalFile, ...]
+    ticker: str,
+    signal_date: date,
+    files: tuple[LocalFile, ...],
+    *,
+    include_raw_close: bool = False,
 ) -> pd.DataFrame:
     """Read one ticker's MA history, then return only the original display range.
 
     The project's adjusted OHLC helper preserves this same adj_close field.
     Do not use raw close or apply the adjustment factor a second time.
     Unavailable or invalid volume stays missing without dropping valid prices.
+    Snapshot consumers can request raw Close in the same projected read; the
+    default Signal Research columns and calculations remain unchanged.
     """
 
     start, end = _price_history_window(signal_date)
     prices = (
         read_local_price_rows(
-            (ticker,), start, end, files, columns=("adj_close", "volume")
+            (ticker,),
+            start,
+            end,
+            files,
+            columns=("adj_close", "volume", "close")
+            if include_raw_close
+            else ("adj_close", "volume"),
         )
         .drop(columns="ticker")
         .rename(columns={"adj_close": "adjusted_close"})

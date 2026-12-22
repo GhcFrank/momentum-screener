@@ -35,7 +35,7 @@ from momentum_screener.rps_notification import (
     SmtpEmailConfig,
     send_rps_email,
 )
-from momentum_screener.storage_manifest import write_json_atomically
+from momentum_screener.storage_manifest import load_manifest, write_json_atomically
 
 LOGGER = logging.getLogger(__name__)
 SCHEDULES = {
@@ -197,18 +197,51 @@ def run_price_attempt(target_session: date, **kwargs: Any) -> dict[str, Any]:
             universe = prices.load_universe(
                 kwargs.get("universe_path", prices.DEFAULT_UNIVERSE)
             )
-            start = target_session - timedelta(days=40)
-            rows = prices.read_affected_partitions(
+            manifest = load_manifest(root / "manifest.json")
+            local_latest = date.fromisoformat(manifest["latest_session"])
+            if local_latest.isoformat() != result["previous_latest_session"]:
+                raise prices.PriceUpdateError(
+                    "Committed manifest changed during no-op validation"
+                )
+            reference = prices.active_reference_sessions(
+                local_latest_session=local_latest, target_session=target_session
+            )
+            first = date.fromisoformat(manifest["actual_min_date"])
+            years = tuple(
+                sorted(
+                    {
+                        target_session.year,
+                        *(day.year for day in reference if day >= first),
+                    }
+                )
+            )
+            rows = prices.read_committed_partitions(
                 root,
-                prices.affected_partition_years(start, target_session),
+                years,
                 tickers=universe,
+                manifest=manifest,
             )
             expected = prices.expected_active_tickers(
-                rows, universe=universe, target_session=target_session
+                rows,
+                universe=universe,
+                target_session=target_session,
+                local_latest_session=local_latest,
+            )
+            result.update(
+                expected_active_ticker_count=len(expected),
+                active_tickers_evaluated=True,
             )
             if not expected:
                 raise prices.PriceUpdateError(
-                    "No active tickers available to verify coverage"
+                    "Cannot validate target coverage: expected active tickers are empty; "
+                    f"local latest {local_latest}, reference {reference[-1]}, "
+                    f"observation window {reference[0]} to {reference[-1]}",
+                    report={
+                        **result,
+                        "status": "validation_failure",
+                        "failure_reason": "empty_expected_active_tickers",
+                        "local_update_success": False,
+                    },
                 )
             ratio, missing = prices.validate_target_coverage(
                 rows, expected_active=expected, target_session=target_session

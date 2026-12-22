@@ -22,6 +22,12 @@ CSV 需要 `session`（或 `date`）及 `ticker`；缺少 `strategy_id` 时使�
 The UI is local-only and reads local CSV/market data.
 价格沿用 `data/processed/prices/` 的本地 manifest 与 parquet，缺失时提示，不自动同步。
 
+Sidebar 顶部可切换 **Stock Search**：无需 Signal CSV，输入本地保留的任意 ticker 和
+历史日期，点击 **Search** 或按 Enter，查看精确交易日 snapshot、价格/成交量图表及
+Historical Price Data。默认日期取本地 marketData manifest 的最新 session；图表默认
+显示前一年至查询日。两个模式分别保留输入及研究状态，搜索不会修改 Notebook。
+日期规则、缓存、缺失数据及未来 RPS 历史曲线扩展点见 [Stock Search 文档](docs/stock-search.md)。
+
 Ticker 表还动态显示 **40D DD / 40D Gain / 120D DD / 120D Gain**：以信号当日原始
 Close 为基准，读取之后最多 40/120 个可用 ticker 交易日的 Low 最小值与 High 最大值，
 计算相对涨跌幅；不包含信号当天，也不是 peak-to-trough 回撤。不足窗口时使用已有数据，

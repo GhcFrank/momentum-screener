@@ -30,6 +30,7 @@ from momentum_screener.prices import (
     PriceUpdateError,
     StagingError,
     UniverseReadError,
+    active_reference_sessions,
     build_batches,
     build_run_key,
     calculate_end_exclusive,
@@ -1242,6 +1243,7 @@ def test_expected_active_uses_prior_ten_sessions_and_coverage_gate() -> None:
     expected = expected_active_tickers(
         old,
         universe=("AAA", "BBB", "OLD"),
+        local_latest_session=date(2026, 1, 2),
         target_session=date(2026, 1, 5),
     )
     assert expected == frozenset({"AAA", "BBB"})
@@ -1333,7 +1335,11 @@ def test_v1_five_column_partition_is_rejected_as_v2(tmp_path: Path) -> None:
 
 
 def write_incremental_fixture(
-    root: Path, tickers: Sequence[str] = ("AAA", "BBB")
+    root: Path,
+    tickers: Sequence[str] = ("AAA", "BBB"),
+    *,
+    sessions: Sequence[date] = (date(2025, 12, 31), date(2026, 1, 2)),
+    latest_only_tickers: Sequence[str] = (),
 ) -> tuple[Path, Path]:
     universe = root / "universe.csv"
     prices_root = root / "prices"
@@ -1347,12 +1353,13 @@ def write_incremental_fixture(
                 10 * (index + 1) - 1 + offset,
                 100 * (index + 1) + offset,
             )
-            for offset, session in enumerate((date(2025, 12, 31), date(2026, 1, 2)))
+            for offset, session in enumerate(sessions)
             for index, ticker in enumerate(tickers)
+            if ticker not in latest_only_tickers or session == max(sessions)
         ]
     )
     counts: dict[str, int] = {}
-    for year in (2025, 2026):
+    for year in sorted({session.year for session in sessions}):
         year_rows = rows.loc[rows["date"].map(lambda value: value.year).eq(year)]
         path = prices_root / "daily" / f"year={year}" / "prices.parquet"
         path.parent.mkdir(parents=True)
@@ -1368,15 +1375,15 @@ def write_incremental_fixture(
                 "schema_version": "daily_prices_v2",
                 "source": "yahoo_finance_via_yfinance",
                 "requested_start": "2016-01-01",
-                "actual_min_date": "2025-12-31",
-                "actual_max_date": "2026-01-02",
+                "actual_min_date": min(sessions).isoformat(),
+                "actual_max_date": max(sessions).isoformat(),
                 "universe_sha256": universe_sha256(tickers),
                 "universe_ticker_count": len(tickers),
                 "successful_ticker_count": len(tickers),
                 "no_data_ticker_count": 0,
                 "failed_ticker_count": 0,
                 "partition_row_counts": counts,
-                "total_row_count": 2 * len(tickers),
+                "total_row_count": len(rows),
                 "completed": True,
             }
         ),
@@ -1388,13 +1395,14 @@ def write_incremental_fixture(
         writer = csv.DictWriter(output_file, fieldnames=COVERAGE_COLUMNS)
         writer.writeheader()
         for ticker in tickers:
+            ticker_dates = rows.loc[rows["ticker"].eq(ticker), "date"]
             writer.writerow(
                 {
                     "ticker": ticker,
                     "status": "success",
-                    "first_date": "2025-12-31",
-                    "last_date": "2026-01-02",
-                    "row_count": 2,
+                    "first_date": ticker_dates.min().isoformat(),
+                    "last_date": ticker_dates.max().isoformat(),
+                    "row_count": len(ticker_dates),
                     "attempt_count": 1,
                     "last_error": "",
                 }
@@ -1979,25 +1987,32 @@ def test_update_integrity_errors_cannot_be_recovered_or_committed(
 
 
 def test_empty_expected_active_set_fails_before_download(tmp_path: Path) -> None:
-    universe, prices_root = write_incremental_fixture(tmp_path)
+    # A genuinely empty reference window: the only committed observations are
+    # on the target itself, which must not validate its own denominator.
+    universe, prices_root = write_incremental_fixture(
+        tmp_path, sessions=(date(2026, 1, 2),)
+    )
+    manifest = index_release_assets(
+        prices_root, json.loads((prices_root / "manifest.json").read_text())
+    )
+    (prices_root / "manifest.json").write_text(json.dumps(manifest))
     before = (prices_root / "manifest.json").read_bytes()
 
     def forbidden_download(**kwargs: Any) -> pd.DataFrame:
         pytest.fail("An empty denominator must fail before downloading")
 
-    with pytest.raises(
-        PriceUpdateError, match="expected active tickers are empty"
-    ) as failure:
-        run_update(
-            universe_path=universe,
-            prices_root=prices_root,
-            refresh_calendar_days=10,
-            target_date=date(2026, 1, 26),
-            download_func=forbidden_download,
-        )
-    assert failure.value.report["target_session_coverage_ratio"] is None
-    assert failure.value.report["expected_active_ticker_count"] == 0
-    assert failure.value.report["local_update_success"] is False
+    result = daily_update.run_price_attempt(
+        date(2026, 1, 2),
+        universe_path=universe,
+        prices_root=prices_root,
+        download_func=forbidden_download,
+    )
+    assert result["failure_reason"] == "empty_expected_active_tickers"
+    assert result["target_session_coverage_ratio"] is None
+    assert result["expected_active_ticker_count"] == 0
+    assert result["active_reference_session"] == "2025-12-31"
+    assert result["local_update_success"] is False
+    assert not result["ready"]
     assert (prices_root / "manifest.json").read_bytes() == before
 
 
@@ -2028,6 +2043,7 @@ def test_no_data_fallback_only_retries_recently_active_tickers() -> None:
             ]
         ),
         universe=("AAA", "BBB", "OLD"),
+        local_latest_session=date(2026, 1, 2),
         target_session=date(2026, 1, 5),
     )
     execution = prices_module.download_incremental_prices(
@@ -2054,6 +2070,312 @@ def test_no_data_fallback_only_retries_recently_active_tickers() -> None:
     assert validate_target_coverage(
         execution.rows, expected_active=active, target_session=date(2026, 1, 5)
     ) == (1.0, ())
+
+
+def test_stale_active_reference_is_ten_inclusive_xnys_sessions() -> None:
+    local_latest, target = date(2026, 10, 1), date(2026, 12, 21)
+    sessions = active_reference_sessions(
+        local_latest_session=local_latest, target_session=target
+    )
+    assert len(sessions) == 10
+    assert (sessions[0], sessions[-1]) == (date(2026, 9, 18), local_latest)
+    rows = canonical_price_rows(
+        [
+            (date(2026, 9, 17), "OLD", 10, 9, 100),
+            (sessions[0], "AAA", 10, 9, 100),
+            (local_latest, "BBB", 10, 9, 100),
+            (local_latest, "OUTSIDE", 10, 9, 100),
+            (target, "NEW", 10, 9, 100),
+        ]
+    )
+    assert expected_active_tickers(
+        rows,
+        universe=("AAA", "BBB", "OLD", "NEW"),
+        local_latest_session=local_latest,
+        target_session=target,
+    ) == frozenset({"AAA", "BBB"})
+    # A normally maintained dataset retains the original T-1 window exactly.
+    assert (
+        active_reference_sessions(
+            local_latest_session=local_latest,
+            target_session=date(2026, 10, 2),
+        )
+        == sessions
+    )
+
+
+def _index_incremental_fixture(prices_root: Path) -> dict[str, Any]:
+    manifest = index_release_assets(
+        prices_root, json.loads((prices_root / "manifest.json").read_text())
+    )
+    (prices_root / "manifest.json").write_text(json.dumps(manifest))
+    return manifest
+
+
+def _catchup_download(**kwargs: Any) -> pd.DataFrame:
+    calendar = prices_module.xcals.get_calendar("XNYS")
+    days = calendar.sessions_in_range(
+        pd.Timestamp(kwargs["start"]),
+        pd.Timestamp(kwargs["end"]) - pd.Timedelta(days=1),
+    )
+    return multi_frame(
+        {ticker: (30.0, 29.0, 300) for ticker in kwargs["tickers"]},
+        dates=[day.date().isoformat() for day in days],
+    )
+
+
+@pytest.mark.parametrize("missing_target_ticker", [False, True])
+def test_stale_update_reaches_download_and_keeps_97_percent_gate(
+    tmp_path: Path,
+    missing_target_ticker: bool,
+) -> None:
+    universe, root = write_incremental_fixture(
+        tmp_path,
+        sessions=(date(2025, 1, 2), date(2026, 9, 18), date(2026, 10, 1)),
+    )
+    _index_incremental_fixture(root)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    calls = []
+
+    def download(**kwargs: Any) -> pd.DataFrame:
+        calls.append(kwargs)
+        result = _catchup_download(**kwargs)
+        if missing_target_ticker:
+            result.loc[pd.Timestamp("2026-12-21"), "BBB"] = float("nan")
+        return result
+
+    kwargs = {
+        "universe_path": universe,
+        "prices_root": root,
+        "target_date": date(2026, 12, 21),
+        "now": datetime(2026, 12, 21, 23, tzinfo=UTC),
+        "max_retries": 0,
+        "pause_seconds": 0,
+        "download_func": download,
+    }
+    if missing_target_ticker:
+        with pytest.raises(prices_module.ProviderNotSettledError) as failure:
+            run_update(**kwargs)
+        result = failure.value.report
+        assert result["expected_active_ticker_count"] == 2
+        assert result["target_session_coverage_ratio"] == 0.5
+        assert all(p.read_bytes() == data for p, data in before.items())
+    else:
+        result = run_update(**kwargs)
+        assert result["local_update_success"]
+        assert result["target_session_coverage_ratio"] == 1
+    assert calls and calls[0]["start"] == "2025-06-19"
+    assert result["active_reference_session"] == "2026-10-01"
+    assert result["active_reference_window_start"] == "2026-09-18"
+    assert result["active_reference_session_count"] == 10
+    assert result["local_data_gap_calendar_days"] == 81
+    assert result["minimum_target_coverage_ratio"] == 0.97
+    assert not result["refresh_window_extended"]
+
+
+def test_extended_gap_creates_new_years_without_rewriting_reference_only_year(
+    tmp_path: Path,
+) -> None:
+    universe, root = write_incremental_fixture(
+        tmp_path,
+        sessions=(date(2024, 12, 20), date(2025, 1, 2)),
+    )
+    previous = _index_incremental_fixture(root)
+    reference_file = root / "daily/year=2024/prices.parquet"
+    before = (reference_file.read_bytes(), reference_file.stat().st_mtime_ns)
+    result = run_update(
+        universe_path=universe,
+        prices_root=root,
+        target_date=date(2027, 1, 15),
+        now=datetime(2027, 1, 15, 23, tzinfo=UTC),
+        refresh_calendar_days=10,
+        max_retries=0,
+        pause_seconds=0,
+        download_func=_catchup_download,
+    )
+    assert result["refresh_window_extended"]
+    assert result["normal_refresh_start"] == "2027-01-05"
+    assert result["effective_refresh_start"] == "2025-01-02"
+    assert result["changed_partition_years"] == [2025, 2026, 2027]
+    assert result["active_reference_window_start"] < result["effective_refresh_start"]
+    assert (reference_file.read_bytes(), reference_file.stat().st_mtime_ns) == before
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert manifest["requested_start"] == "2016-01-01"
+    assert manifest["actual_min_date"] == previous["actual_min_date"]
+    assert manifest["latest_session"] == "2027-01-15"
+    assert manifest["assets"]["2024"] == previous["assets"]["2024"]
+    rows = read_affected_partitions(
+        root, (2024, 2025, 2026, 2027), tickers=("AAA", "BBB")
+    )
+    assert (
+        manifest["total_row_count"]
+        == len(rows)
+        == sum(manifest["partition_row_counts"].values())
+    )
+    with (root / "ticker_coverage.csv").open() as handle:
+        coverage = list(csv.DictReader(handle))
+    assert all(
+        int(row["row_count"]) == int(rows["ticker"].eq(row["ticker"]).sum())
+        for row in coverage
+    )
+
+
+@pytest.mark.parametrize("damage", ["missing", "hash", "endpoint"])
+def test_invalid_committed_reference_year_fails_before_catchup_download(
+    tmp_path: Path, damage: str
+) -> None:
+    universe, root = write_incremental_fixture(
+        tmp_path,
+        sessions=(date(2024, 12, 20), date(2025, 1, 2)),
+    )
+    manifest = _index_incremental_fixture(root)
+    path = root / "daily/year=2024/prices.parquet"
+    if damage == "missing":
+        path.unlink()
+    elif damage == "hash":
+        path.write_bytes(path.read_bytes() + b"corrupt")
+    else:
+        manifest["actual_max_date"] = manifest["latest_session"] = "2025-01-03"
+        (root / "manifest.json").write_text(json.dumps(manifest))
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def forbidden(**kwargs: Any):
+        pytest.fail("Invalid committed history must fail before Yahoo")
+
+    with pytest.raises(
+        (PriceUpdateError, DataValidationError, manifest_module.ManifestError, OSError)
+    ):
+        run_update(
+            universe_path=universe,
+            prices_root=root,
+            target_date=date(2027, 1, 15),
+            now=datetime(2027, 1, 15, 23, tzinfo=UTC),
+            refresh_calendar_days=10,
+            download_func=forbidden,
+        )
+    assert all(p.read_bytes() == data for p, data in before.items())
+    assert not (root / "daily/year=2026/prices.parquet").exists()
+
+
+@pytest.mark.parametrize("whole_session", [True, False])
+def test_catchup_rejects_entire_missing_sessions_but_allows_per_ticker_gaps(
+    tmp_path: Path, whole_session: bool
+) -> None:
+    universe, root = write_incremental_fixture(tmp_path)
+    _index_incremental_fixture(root)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def download(**kwargs: Any):
+        result = _catchup_download(**kwargs).loc["2025-12-31":]
+        if whole_session:
+            return result.drop(index=pd.Timestamp("2026-01-06"))
+        result.loc[pd.Timestamp("2026-01-06"), "BBB"] = float("nan")
+        return result
+
+    kwargs = {
+        "universe_path": universe,
+        "prices_root": root,
+        "target_date": date(2026, 1, 8),
+        "now": datetime(2026, 1, 8, 23, tzinfo=UTC),
+        "refresh_calendar_days": 10,
+        "max_retries": 0,
+        "pause_seconds": 0,
+        "download_func": download,
+    }
+    if whole_session:
+        with pytest.raises(PriceUpdateError, match="complete XNYS session") as failure:
+            run_update(**kwargs)
+        assert failure.value.report["failure_reason"] == "missing_catchup_sessions"
+        assert failure.value.report["target_session_coverage_ratio"] == 1
+        assert failure.value.report["missing_catchup_sessions"] == ["2026-01-06"]
+        assert all(p.read_bytes() == data for p, data in before.items())
+    else:
+        result = run_update(**kwargs)
+        assert result["local_update_success"]
+        rows = read_affected_partitions(root, (2026,), tickers=("AAA", "BBB"))
+        assert rows.loc[rows["date"].eq(date(2026, 1, 6)), "ticker"].tolist() == ["AAA"]
+
+
+def test_noop_excludes_target_only_tickers_from_active_reference(
+    tmp_path: Path,
+) -> None:
+    universe, root = write_incremental_fixture(
+        tmp_path,
+        tickers=("AAA", "BBB", "NEW"),
+        latest_only_tickers=("NEW",),
+    )
+    _index_incremental_fixture(root)
+    result = daily_update.run_price_attempt(
+        date(2026, 1, 2),
+        universe_path=universe,
+        prices_root=root,
+        download_func=lambda **kwargs: pytest.fail("No-op must not download"),
+    )
+    assert result["status"] == "no_op" and result["ready"]
+    assert result["active_reference_session"] == "2025-12-31"
+    assert result["expected_active_ticker_count"] == 2
+    assert result["target_session_coverage_ratio"] == 1
+
+
+def test_stale_dry_run_reports_windows_without_reading_parquet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    universe, root = write_incremental_fixture(
+        tmp_path,
+        sessions=(date(2024, 12, 20), date(2025, 1, 2)),
+    )
+    _index_incremental_fixture(root)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Dry-run must not read partition bytes or download")
+
+    monkeypatch.setattr(pq, "read_table", forbidden)
+    monkeypatch.setattr(prices_module, "validate_asset_size_and_hash", forbidden)
+    result = run_update(
+        universe_path=universe,
+        prices_root=root,
+        target_date=date(2027, 1, 15),
+        now=datetime(2027, 1, 15, 23, tzinfo=UTC),
+        refresh_calendar_days=10,
+        dry_run=True,
+        download_func=forbidden,
+    )
+    assert result["previous_latest_session"] == "2025-01-02"
+    assert result["active_reference_session"] == "2025-01-02"
+    assert result["active_reference_session_count"] == 10
+    assert result["affected_years"] == [2025, 2026, 2027]
+    assert result["refresh_start"] == result["effective_refresh_start"] == "2025-01-02"
+    assert result["refresh_window_extended"]
+    assert result["expected_active_ticker_count"] is None
+    assert result["active_tickers_evaluated"] is False
+    assert (
+        prices_module.main(
+            [
+                "update",
+                "--dry-run",
+                "--prices-root",
+                str(root),
+                "--universe",
+                str(universe),
+                "--target-date",
+                "2026-12-21",
+                "--refresh-calendar-days",
+                "10",
+            ]
+        )
+        == 0
+    )
+    printed = json.loads(capsys.readouterr().out)
+    assert (
+        printed["active_reference_window_start"]
+        == result["active_reference_window_start"]
+    )
+    assert printed["normal_refresh_start"] == "2026-12-11"
+    assert printed["effective_refresh_start"] == "2025-01-02"
+    assert printed["expected_active_ticker_count"] is None
+    assert printed["active_tickers_evaluated"] is False
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
 
 
 def test_run_update_replacement_failure_rolls_back_every_formal_file(

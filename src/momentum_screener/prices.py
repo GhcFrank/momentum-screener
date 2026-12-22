@@ -2300,8 +2300,10 @@ def calculate_refresh_start(
     dataset_min_date: date,
     target_session: date,
     refresh_calendar_days: int = DEFAULT_REFRESH_CALENDAR_DAYS,
+    *,
+    local_latest_session: date | None = None,
 ) -> date:
-    """Clamp the rolling calendar-day refresh window to the dataset start."""
+    """Clamp the normal window, extending it to include a stale local endpoint."""
 
     if refresh_calendar_days < 0:
         raise ValueError("refresh_calendar_days cannot be negative")
@@ -2309,10 +2311,10 @@ def calculate_refresh_start(
         raise PriceUpdateError(
             f"Dataset minimum {dataset_min_date} is after target {target_session}"
         )
-    return max(
-        dataset_min_date,
-        target_session - timedelta(days=refresh_calendar_days),
-    )
+    start = target_session - timedelta(days=refresh_calendar_days)
+    if local_latest_session is not None:
+        start = min(start, local_latest_session)
+    return max(dataset_min_date, start)
 
 
 def affected_partition_years(
@@ -2381,6 +2383,45 @@ def read_affected_partitions(
     if combined.duplicated(["date", "ticker"]).any():
         raise DataValidationError("Affected partitions contain duplicate keys")
     return combined
+
+
+def read_committed_partitions(
+    prices_root: Path,
+    years: Sequence[int],
+    *,
+    tickers: Sequence[str],
+    manifest: Mapping[str, Any],
+) -> pd.DataFrame:
+    """Validate committed inputs before using their observations or rewriting.
+
+    Callers pass committed years only. New years have no old rows and are
+    created and validated by the existing staging transaction, never here.
+    """
+    if "assets" in manifest:
+        manifest = validate_manifest(manifest, require_assets=True)
+        for key in [*(str(year) for year in years), "ticker_coverage"]:
+            asset = manifest["assets"].get(key)
+            if asset is None:
+                raise PriceUpdateError(
+                    f"Existing manifest is missing required asset {key}"
+                )
+            validate_asset_size_and_hash(prices_root / str(asset["local_path"]), asset)
+    rows = read_affected_partitions(prices_root, years, tickers=tickers)
+    counts = rows.groupby(rows["date"].map(lambda value: value.year)).size()
+    for year in years:
+        if manifest["partition_row_counts"].get(str(year)) != int(counts.get(year, 0)):
+            raise DataValidationError(
+                f"Committed partition {year} row count differs from manifest"
+            )
+    first = _manifest_date(manifest, "actual_min_date")
+    last = _manifest_date(manifest, "actual_max_date")
+    if not rows.empty and not rows["date"].between(first, last).all():
+        raise DataValidationError("Committed price dates are outside manifest bounds")
+    if first.year in years and (rows.empty or rows["date"].min() != first):
+        raise DataValidationError("Committed earliest price date differs from manifest")
+    if last.year in years and (rows.empty or rows["date"].max() != last):
+        raise DataValidationError("Committed latest price date differs from manifest")
+    return rows
 
 
 def download_incremental_prices(
@@ -2570,30 +2611,50 @@ def upsert_refresh_window(
     return combined
 
 
-def expected_active_tickers(
-    old_rows: pd.DataFrame,
+def active_reference_sessions(
     *,
-    universe: Sequence[str],
+    local_latest_session: date,
     target_session: date,
     session_count: int = 10,
-) -> frozenset[str]:
-    """Find Universe tickers observed in the prior fixed XNYS session window."""
+) -> tuple[date, ...]:
+    """Ten fixed sessions ending at the committed endpoint or T-1, whichever is earlier."""
 
     if session_count <= 0:
         raise ValueError("session_count must be positive")
     calendar = xcals.get_calendar("XNYS")
     target = pd.Timestamp(target_session)
     try:
-        previous = calendar.previous_session(target)
+        previous = calendar.previous_session(target).date()
+        reference = min(local_latest_session, previous)
+        if not calendar.is_session(pd.Timestamp(reference)):
+            raise ValueError("Active reference date is not an XNYS session")
+        sessions = [reference]
+        cursor = pd.Timestamp(reference)
+        for _ in range(session_count - 1):
+            cursor = calendar.previous_session(cursor)
+            sessions.append(cursor.date())
     except ValueError as exc:
         raise PriceUpdateError(
-            f"Cannot determine sessions before target {target_session}"
+            f"Cannot determine active reference window: local latest {local_latest_session}, "
+            f"target {target_session}: {exc}"
         ) from exc
-    sessions = [previous.date()]
-    cursor = previous
-    for _ in range(session_count - 1):
-        cursor = calendar.previous_session(cursor)
-        sessions.append(cursor.date())
+    return tuple(reversed(sessions))
+
+
+def expected_active_tickers(
+    old_rows: pd.DataFrame,
+    *,
+    universe: Sequence[str],
+    local_latest_session: date,
+    target_session: date,
+    session_count: int = 10,
+) -> frozenset[str]:
+    """Find Universe tickers in a fixed window of committed observations only."""
+    sessions = active_reference_sessions(
+        local_latest_session=local_latest_session,
+        target_session=target_session,
+        session_count=session_count,
+    )
     observed = set(old_rows.loc[old_rows["date"].isin(sessions), "ticker"].astype(str))
     return frozenset(observed.intersection(universe))
 
@@ -3026,6 +3087,23 @@ def run_update(
             "Existing price manifest contains a partition before requested_start"
         )
     actual_max = _manifest_date(existing_manifest, "actual_max_date")
+    if actual_min > actual_max or any(
+        int(year) > actual_max.year for year in raw_partition_counts
+    ):
+        raise PriceUpdateError(
+            "Existing manifest partition years or actual date bounds are inconsistent"
+        )
+    if "assets" in existing_manifest:
+        # Metadata validation is cheap and also applies to dry-run/no-op. Asset
+        # bytes and Parquet rows are validated only when actually read below.
+        existing_manifest = validate_manifest(existing_manifest, require_assets=True)
+    elif (
+        "latest_session" in existing_manifest
+        and _manifest_date(existing_manifest, "latest_session") != actual_max
+    ):
+        raise PriceUpdateError(
+            "Existing manifest latest_session differs from actual_max_date"
+        )
     target_session = determine_target_session(
         now=now,
         target_date=target_date,
@@ -3034,7 +3112,14 @@ def run_update(
         allow_partial_session=allow_partial_session,
     )
     refresh_start = calculate_refresh_start(
-        dataset_start, target_session, refresh_calendar_days
+        dataset_start,
+        target_session,
+        refresh_calendar_days,
+        local_latest_session=actual_max,
+    )
+    normal_refresh_start = target_session - timedelta(days=refresh_calendar_days)
+    reference_sessions = active_reference_sessions(
+        local_latest_session=actual_max, target_session=target_session
     )
     years = affected_partition_years(refresh_start, target_session)
     preview: dict[str, Any] = {
@@ -3044,7 +3129,43 @@ def run_update(
         "refresh_start": refresh_start.isoformat(),
         "affected_years": list(years),
         "previous_latest_session": actual_max.isoformat(),
+        "local_data_gap_calendar_days": (target_session - actual_max).days,
+        "active_reference_session": reference_sessions[-1].isoformat(),
+        "active_reference_window_start": reference_sessions[0].isoformat(),
+        "active_reference_window_end": reference_sessions[-1].isoformat(),
+        "active_reference_session_count": len(reference_sessions),
+        "expected_active_ticker_count": None,
+        "active_tickers_evaluated": False,
+        "configured_refresh_calendar_days": refresh_calendar_days,
+        "normal_refresh_start": normal_refresh_start.isoformat(),
+        "effective_refresh_start": refresh_start.isoformat(),
+        "refresh_window_extended": refresh_start
+        < max(dataset_start, normal_refresh_start),
+        "target_session_coverage_ratio": None,
+        "minimum_target_coverage_ratio": max(
+            DEFAULT_MINIMUM_TARGET_COVERAGE, minimum_coverage
+        ),
     }
+    LOGGER.info(
+        "Local dataset latest session: %s; target session: %s; local data gap: %d calendar days",
+        actual_max,
+        target_session,
+        preview["local_data_gap_calendar_days"],
+    )
+    LOGGER.info(
+        "Active ticker reference session: %s; observation window: %s to %s (%d XNYS sessions)",
+        reference_sessions[-1],
+        reference_sessions[0],
+        reference_sessions[-1],
+        len(reference_sessions),
+    )
+    LOGGER.info("Refresh window: %s to %s", refresh_start, target_session)
+    if preview["refresh_window_extended"]:
+        LOGGER.info(
+            "Extended refresh start from %s to %s to cover the committed local endpoint",
+            max(dataset_start, normal_refresh_start),
+            refresh_start,
+        )
     if target_session <= actual_max:
         preview["status"] = "no_op"
         preview["local_update_success"] = True
@@ -3058,7 +3179,7 @@ def run_update(
         return preview
     if dry_run:
         LOGGER.info(
-            "Dry run: target=%s refresh_start=%s years=%s",
+            "Dry run: target=%s refresh_start=%s years=%s; active ticker count not evaluated (metadata only)",
             target_session,
             refresh_start,
             ",".join(str(value) for value in years),
@@ -3115,28 +3236,46 @@ def run_update(
         if not 0 <= minimum_coverage <= 1:
             raise ValueError("minimum_coverage must be between zero and one")
         minimum_coverage = max(DEFAULT_MINIMUM_TARGET_COVERAGE, minimum_coverage)
-        if "assets" in existing_manifest:
-            existing_manifest = validate_manifest(
-                existing_manifest, require_assets=True
-            )
-            for key in [*(str(year) for year in years), "ticker_coverage"]:
-                asset = existing_manifest["assets"].get(key)
-                if asset is None:
-                    raise PriceUpdateError(
-                        f"Existing manifest is missing required asset {key}"
-                    )
-                validate_asset_size_and_hash(
-                    prices_root / str(asset["local_path"]), asset
+        for year in years:
+            if (
+                year > actual_max.year
+                and (prices_root / "daily" / f"year={year}" / "prices.parquet").exists()
+            ):
+                raise PriceUpdateError(
+                    f"Uncommitted price partition already exists for new year {year}"
                 )
-        old_rows = read_affected_partitions(prices_root, years, tickers=tickers)
-        expected_active = expected_active_tickers(
-            old_rows, universe=tickers, target_session=target_session
+        # Read reference-only years as well, but only rewrite affected years.
+        # A missing year within committed coverage remains an error. Years
+        # after the committed endpoint legitimately have no existing asset.
+        reference_years = {
+            day.year for day in reference_sessions if day.year >= actual_min.year
+        }
+        committed_years = tuple(
+            sorted(
+                {year for year in years if year <= actual_max.year} | reference_years
+            )
         )
+        committed_rows = read_committed_partitions(
+            prices_root, committed_years, tickers=tickers, manifest=existing_manifest
+        )
+        expected_active = expected_active_tickers(
+            committed_rows,
+            universe=tickers,
+            target_session=target_session,
+            local_latest_session=actual_max,
+        )
+        old_rows = committed_rows.loc[
+            committed_rows["date"].map(lambda day: day.year).isin(years)
+        ].copy()
+        preview["expected_active_ticker_count"] = len(expected_active)
+        preview["active_tickers_evaluated"] = True
+        LOGGER.info("Expected active tickers: %d", len(expected_active))
     except Exception as exc:
         record_validation_failure(exc, "invalid_existing_dataset")
         raise
     if not expected_active:
         report = {
+            **preview,
             "run_id": run_id,
             "started_at_utc": update_started_at,
             "finished_at_utc": _utc_now_iso(),
@@ -3163,7 +3302,10 @@ def run_update(
             execution=execution,
         )
         raise PriceUpdateError(
-            f"Cannot validate target coverage: expected active tickers are empty; diagnostics: {diagnostic}",
+            f"Cannot validate target coverage: expected active tickers are empty; "
+            f"local latest {actual_max}, reference {reference_sessions[-1]}, "
+            f"observation window {reference_sessions[0]} to {reference_sessions[-1]} "
+            f"({len(reference_sessions)} XNYS sessions); diagnostics: {diagnostic}",
             report={**report, "diagnostics_path": str(diagnostic)},
         )
     try:
@@ -3242,6 +3384,7 @@ def run_update(
             allow_partial_session=True,
         )
         report = {
+            **preview,
             "run_id": run_id,
             "started_at_utc": update_started_at,
             "finished_at_utc": _utc_now_iso(),
@@ -3273,6 +3416,27 @@ def run_update(
             f"required {minimum_coverage:.4f}; diagnostics: {diagnostic}",
             report={**report, "diagnostics_path": str(diagnostic)},
         ) from None
+    # Coverage of the final day alone cannot prove that a catch-up included its
+    # missing interval. Require at least one valid Universe observation on each
+    # intervening official session, without imposing per-ticker completeness.
+    catchup_sessions = xcals.get_calendar("XNYS").sessions_in_range(
+        pd.Timestamp(actual_max), pd.Timestamp(target_session)
+    )[1:]
+    missing_sessions = sorted(
+        {day.date() for day in catchup_sessions}.difference(merged["date"])
+    )
+    if missing_sessions:
+        preview["missing_catchup_session_count"] = len(missing_sessions)
+        preview["missing_catchup_sessions"] = [
+            day.isoformat() for day in missing_sessions[:10]
+        ]
+        exc = PriceUpdateError(
+            f"Catch-up interval {actual_max} to {target_session} is missing "
+            f"{len(missing_sessions)} complete XNYS session(s): "
+            + ", ".join(str(day) for day in missing_sessions[:10])
+        )
+        record_validation_failure(exc, "missing_catchup_sessions")
+        raise exc
     run_timestamp = _utc_now_iso()
     staging_parent = prices_root / ".update_staging"
     backup_parent = prices_root / ".update_backup"
@@ -3312,6 +3476,7 @@ def run_update(
         )
         staged_relative_paths.add("update_missing_tickers.csv")
         update_report: dict[str, Any] = {
+            **preview,
             "run_id": run_id,
             "started_at_utc": update_started_at,
             "finished_at_utc": run_timestamp,
@@ -3614,6 +3779,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if args.result_json is not None:
                 _write_json_atomically(args.result_json, result)
+            if args.dry_run:
+                print(json.dumps(result, indent=2, sort_keys=True))
         except (PriceBackfillError, OSError, ValueError) as exc:
             LOGGER.error("Daily price update failed: %s", exc)
             return 1

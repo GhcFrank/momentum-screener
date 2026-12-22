@@ -1699,6 +1699,27 @@ def test_pull_update_inputs_restores_fresh_runner_dataset(tmp_path: Path) -> Non
     )
 
 
+def test_pull_update_inputs_includes_stale_endpoint_and_reference_year(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    universe, prices_root, release, content, _ = make_fresh_runner_remote(tmp_path)
+    # Keep this a planning test: the existing fake remote manifest ends on
+    # January 2, so its reference window crosses the preceding year.
+    monkeypatch.setattr(release_module, "pull_release_dataset", lambda **kwargs: kwargs)
+    result = pull_update_inputs(
+        repository="owner/repo",
+        output_root=prices_root,
+        universe_path=universe,
+        target_date=date(2026, 12, 21),
+        refresh_calendar_days=10,
+        client=cast(Any, FakeClient(release, content)),
+        expected_universe_size=1,
+    )
+    assert result["years"] == (2025, 2026)
+    assert not prices_root.exists()
+
+
 def test_fresh_runner_identity_mismatch_stops_before_dataset_assets(
     tmp_path: Path,
 ) -> None:

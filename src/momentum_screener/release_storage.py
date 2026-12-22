@@ -891,6 +891,7 @@ def pull_update_inputs(
     """Pull only the partitions and coverage required by the next daily update."""
 
     from momentum_screener.prices import (  # local import avoids import-time coupling
+        active_reference_sessions,
         affected_partition_years,
         calculate_refresh_start,
         determine_target_session,
@@ -924,9 +925,23 @@ def pull_update_inputs(
         timezone=timezone,
     )
     refresh_start = calculate_refresh_start(
-        dataset_start, target, refresh_calendar_days
+        dataset_start,
+        target,
+        refresh_calendar_days,
+        local_latest_session=_parse_iso_manifest_date(manifest, "latest_session"),
     )
-    years = affected_partition_years(refresh_start, target)
+    reference = active_reference_sessions(
+        local_latest_session=_parse_iso_manifest_date(manifest, "latest_session"),
+        target_session=target,
+    )
+    years = tuple(
+        sorted(
+            {
+                *affected_partition_years(refresh_start, target),
+                *(day.year for day in reference),
+            }
+        )
+    )
     return pull_release_dataset(
         repository=resolved_repository,
         release_tag=release_tag,
