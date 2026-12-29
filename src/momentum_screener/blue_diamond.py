@@ -18,6 +18,15 @@ from momentum_screener.prices import (
 )
 from momentum_screener.rps import INVALID_RPS
 from momentum_screener.rps_storage import DEFAULT_RPS_ROOT
+from momentum_screener.strategy_conditions import (
+    Value,
+    boolean,
+    compare,
+    definitions,
+    group,
+    rps_available,
+    set_condition_tree,
+)
 from momentum_screener.strategy_data import (
     StrategyDataError,
     calculate_turnover_columns,
@@ -212,17 +221,13 @@ def extreme_rps_mask(
     rows: pd.DataFrame, *, config: BlueDiamondConfig = DEFAULT_CONFIG
 ) -> pd.Series:
     """The same exact cheap prefilter used by the full formula and both runners."""
-    rps20 = pd.to_numeric(rows["rps20"], errors="coerce")
-    rps50 = pd.to_numeric(rows["rps50"], errors="coerce")
-    available = rps20.between(0, 100) & rps50.between(0, 100)
-    return available & (
-        rps50.ge(config.rps50_threshold_strong)
-        | rps20.ge(config.rps20_threshold_strong)
-        | (
-            rps50.ge(config.rps50_threshold_combined)
-            & (rps20 + rps50).ge(config.rps_sum_threshold)
+    prepared = rows.assign(
+        rps_sum=(
+            pd.to_numeric(rows["rps20"], errors="coerce")
+            + pd.to_numeric(rows["rps50"], errors="coerce")
         )
     )
+    return definitions(blue_diamond_conditions(config))["extreme_rps"].mask(prepared)
 
 
 def _no_deep_pullback_since_high(
@@ -248,6 +253,256 @@ def _no_deep_pullback_since_high(
     return pd.Series(result, index=pullback.index)
 
 
+def blue_diamond_conditions(config: BlueDiamondConfig = DEFAULT_CONFIG):
+    """The canonical screening predicate, including every alternative branch."""
+    rps = group(
+        "extreme_rps",
+        "AND",
+        rps_available("rps20"),
+        rps_available("rps50"),
+        group(
+            "rps_qualification",
+            "OR",
+            compare(
+                "rps50_strong",
+                "rps50",
+                ">=",
+                config.rps50_threshold_strong,
+                label="Strong RPS50 qualification",
+                unit="RPS points",
+                description="RPS 资格的可选分支：当前观测的 RPS50 达到强度下限即可；包含等于。",
+            ),
+            compare(
+                "rps20_strong",
+                "rps20",
+                ">=",
+                config.rps20_threshold_strong,
+                label="Strong RPS20 qualification",
+                unit="RPS points",
+                description="RPS 资格的可选分支：当前观测的 RPS20 达到强度下限即可；包含等于。",
+            ),
+            group(
+                "rps_combined",
+                "AND",
+                compare(
+                    "rps50_combined",
+                    "rps50",
+                    ">=",
+                    config.rps50_threshold_combined,
+                    label="RPS50 floor for combined qualification",
+                    unit="RPS points",
+                    description="组合 RPS 分支的必要条件：当前 RPS50 达到组合下限；还必须同时满足 RPS20 与 RPS50 之和的下限。包含等于。",
+                ),
+                compare(
+                    "rps_sum_min",
+                    "rps_sum",
+                    ">=",
+                    config.rps_sum_threshold,
+                    label="Combined RPS20 and RPS50 strength",
+                    unit="RPS points",
+                    available=(Value("rps20"), Value("rps50")),
+                    description="组合 RPS 分支的必要条件：当前 RPS20 + RPS50 达到总和下限；两项当日 RPS 都必须可用，包含等于。",
+                ),
+                label="Combined RPS qualification",
+                description="RPS 资格的第三个可选分支：同时要求 RPS50 下限和 RPS20 + RPS50 总和下限；本分支通过可替代任一单项强 RPS 分支。",
+            ),
+            label="Alternative RPS qualifications",
+            description="当前 RPS 资格的三个替代分支：RPS50 强、RPS20 强或组合 RPS 强，任一个分支满足即可。",
+        ),
+        label="Available and qualified RPS",
+        description="核心信号的必要条件：当前观测的 RPS20 和 RPS50 均可用，且至少一个 RPS 强度分支满足；不以其他日期补齐。",
+    )
+    core = group(
+        "core_signal",
+        "AND",
+        group(
+            "controlled_pullback",
+            "AND",
+            compare(
+                "pullback_max",
+                "pullback",
+                "<=",
+                config.pullback_max,
+                label="Current adjusted-price pullback limit",
+                unit="ratio",
+                description=(
+                    f"必要条件：以最近 {config.pullback_lookback} 条观测（含当前）中最近一次最高复权 High 为锚点，"
+                    "以锚点之后至当前的最低复权 Low 计算 (recent_high - recent_low) / recent_high；"
+                    "锚点为当前时使用当前 Low。回撤不得超过上限，包含等于；相同高点或低点选最近一次。"
+                ),
+            ),
+            boolean(
+                "no_deep_pullback_since_high",
+                label="No excessive pullback after the high",
+                available=(Value("pullback"), Value("history_sufficient")),
+                description=(
+                    f"必要条件：当前最近 {config.pullback_lookback} 条观测的最高复权 High 锚点之后至当前，"
+                    f"每条观测各自计算的历史 pullback 均须有限且 <= {config.pullback_max:g}；"
+                    "锚点当天不计入检查，今天即锚点时空窗口通过。任一路径值缺失则原策略返回 False，诊断需完整历史。"
+                ),
+            ),
+            label="Controlled adjusted-price pullback",
+            description="核心信号的必要条件：当前回撤不超上限，并且当前高点锚点之后的每次历史回撤都不超上限；两个条件必须同时满足。",
+        ),
+        compare(
+            "near_250_high",
+            "price_position_250",
+            ">",
+            config.price_position_250_min,
+            label=f"Adjusted close near its {config.price_high_lookback}-observation high",
+            unit="ratio",
+            description=(
+                f"必要条件：当前复权 Close / 最近 {config.price_high_lookback} 条观测（含当前）的最高复权 Close "
+                "必须严格大于价格位置下限；分母要求完整有效窗口，等于下限不通过。"
+            ),
+        ),
+        rps,
+        compare(
+            "near_ma20",
+            "ma20_distance",
+            "<",
+            config.ma20_distance_max,
+            label=f"Adjusted close distance to MA{config.ma20}",
+            unit="ratio",
+            description=(
+                f"必要条件：当前复权 Close / 复权 Close 的 {config.ma20} 条观测简单均线（含当前）"
+                "必须严格小于距离上限；等于不通过。本条件仅设距离上限，未单独要求收盘价高于均线。"
+            ),
+        ),
+        group(
+            "strong_ma_structure",
+            "AND",
+            compare(
+                "close_below_ma20_limit",
+                "close_below_ma20_count",
+                "<=",
+                config.max_close_below_ma20_days,
+                label=f"Limited closes below MA{config.ma20}",
+                unit="observations",
+                description=(
+                    f"必要条件：最近 {_STRUCTURE_WINDOW} 条观测（含当前）中，复权 Close 严格低于各自当日 "
+                    f"MA{config.ma20} 的次数不得超过上限；MA 使用 {config.ma20} 条复权 Close 的简单均值。"
+                    "计数上限包含等于，整个计数窗口的价格和均线均须可用。"
+                ),
+            ),
+            compare(
+                "close_below_ma10_limit",
+                "close_below_ma10_count",
+                "<=",
+                config.max_close_below_ma10_days,
+                label=f"Limited closes below MA{config.ma10}",
+                unit="observations",
+                description=(
+                    f"必要条件：最近 {_STRUCTURE_WINDOW} 条观测（含当前）中，复权 Close 严格低于各自当日 "
+                    f"MA{config.ma10} 的次数不得超过上限；MA 使用 {config.ma10} 条复权 Close 的简单均值。"
+                    "计数上限包含等于，整个计数窗口的价格和均线均须可用。"
+                ),
+            ),
+            group(
+                "low_support_or_rps_exception",
+                "OR",
+                compare(
+                    "low_below_ma20_limit",
+                    "low_below_ma20_count",
+                    "<=",
+                    config.max_low_below_ma20_days,
+                    label=f"Limited lows below MA{config.ma20}",
+                    unit="observations",
+                    description=(
+                        f"均线支撑的可选分支：最近 {_STRUCTURE_WINDOW} 条观测（含当前）中，复权 Low "
+                        f"严格低于各自当日 {config.ma20} 条复权 Close 简单均线的次数不得超过上限；"
+                        "包含等于，整个计数窗口须可用。该分支失败时仍可由 RPS50 例外分支通过。"
+                    ),
+                ),
+                compare(
+                    "rps50_exception",
+                    "rps50",
+                    ">=",
+                    config.rps50_super_strong,
+                    label="RPS50 exception to the low-count limit",
+                    unit="RPS points",
+                    description="均线支撑的可选例外分支：当前 RPS50 达到更高强度下限，即可替代 Low 跌破均线次数限制；包含等于。其他核心条件仍必须满足。",
+                ),
+                label="Low-count support or RPS50 exception",
+                description="均线结构的必要子组：Low 跌破均线次数合格，或当前 RPS50 达到例外下限，任一个满足即可。",
+            ),
+            label="Adjusted-price moving-average structure",
+            description=(
+                f"核心信号的必要条件：最近 {_STRUCTURE_WINDOW} 条观测中的两项 Close 跌破均线次数均受限，"
+                "并且 Low 跌破均线次数合格或 RPS50 例外成立；每次比较使用该历史观测自己的均线。"
+            ),
+        ),
+        group(
+            "long_term_trend",
+            "AND",
+            *(
+                compare(
+                    f"ma50_above_ma{window}",
+                    "ma50",
+                    ">",
+                    Value(f"ma{window}"),
+                    label=f"MA{config.ma50} above MA{getattr(config, f'ma{window}')}",
+                    unit="price",
+                    description=(
+                        f"必要条件：当前 {config.ma50} 条复权 Close 简单均线严格高于 "
+                        f"{getattr(config, f'ma{window}')} 条复权 Close 简单均线；"
+                        "两条均线各自包含当前观测且须有完整窗口，相等不通过。"
+                    ),
+                )
+                for window in (120, 200, 250)
+            ),
+            label="Adjusted-price long-term trend",
+            description=(
+                f"核心信号的必要条件：MA{config.ma50} 同时严格高于 MA{config.ma120}、"
+                f"MA{config.ma200} 和 MA{config.ma250}；所有均线均为包含当前观测的复权 Close 简单均线。"
+            ),
+        ),
+        boolean(
+            "history_sufficient",
+            label="Sufficient valid adjusted-price history",
+            availability=True,
+            display=Value("history_session_count"),
+            threshold=config.required_price_rows,
+            description=(
+                f"必要的数据条件：最近连续 {config.required_price_rows} 条该股票观测（含当前）都必须有有效复权 OHLC；"
+                "原始 OHLC、保存的复权 Close 及复权因子必须有限且严格为正，缺失不回填。"
+                "窗口按已有股票观测计算；Actual 显示载入观测总数，足够行数本身不保证窗口内每行有效。"
+            ),
+        ),
+        label="Core technical signal",
+        description="核心技术资格：回撤、长期价格位置、RPS、均线距离、均线结构、长期均线趋势及有效历史必须全部满足。Core 与换手过滤版复用本组，Core 不应用换手资格。",
+    )
+    turnover = group(
+        "normal_turnover",
+        "AND",
+        boolean(
+            "market_cap_available",
+            label="Exact-date turnover inputs available",
+            availability=True,
+            description="换手过滤版的必要数据条件：当前观测同日 Market Cap 和未复权原始 Close 均须有限且 > 0，原始 Volume 须有限且 >= 0；不使用复权价格或其他日期市值替代。缺少任一项则换手不可用。",
+        ),
+        compare(
+            "turnover_limit",
+            "turnover",
+            "<",
+            config.turnover_max,
+            label="Market-cap turnover proxy below limit",
+            unit="ratio",
+            description="换手过滤版的必要条件：当前未复权原始 Close × 原始 Volume / 同日 Market Cap 严格低于上限；等于不通过。这是市值换手代理值，并非流通股换手率，Core 不应用此条件。",
+        ),
+        label="Market-cap turnover eligibility",
+        description="仅换手过滤版应用：同日市值、原始收盘价和成交量须可用，且原始成交金额 / 同日市值严格低于上限；Core 不应用本组。",
+    )
+    return group(
+        "signal",
+        "AND",
+        core,
+        turnover,
+        label="Turnover-filtered Blue Diamond signal",
+        description="最终 Blue Diamond 信号要求核心技术资格与市值换手资格同时满足；按每条当前观测独立判定，不添加冷却期或新入场转换要求。",
+    )
+
+
 def calculate_blue_diamond_features(
     frame: pd.DataFrame,
     *,
@@ -266,6 +521,8 @@ def calculate_blue_diamond_features(
     if frame.empty:
         return _empty_result()
     result = frame.copy()
+    _root = blue_diamond_conditions(config)
+    _conditions = definitions(_root)
     result["date"] = normalize_date_values(result["date"])
     if result["ticker"].isna().any() or result["ticker"].astype(str).nunique() != 1:
         raise ValueError("Blue Diamond features require exactly one ticker")
@@ -281,7 +538,7 @@ def calculate_blue_diamond_features(
     for column in ("rps20", "rps50"):
         result[f"{column}_available"] = result[column].between(0, 100)
     result["rps_sum"] = result["rps20"] + result["rps50"]
-    result["extreme_rps"] = extreme_rps_mask(result, config=config)
+    result["extreme_rps"] = _conditions["extreme_rps"].mask(result)
 
     result["raw_close"] = pd.to_numeric(result["close"], errors="coerce").astype(
         "float64"
@@ -305,17 +562,12 @@ def calculate_blue_diamond_features(
     result["no_deep_pullback_since_high"] = _no_deep_pullback_since_high(
         result["pullback"], anchor, config.pullback_max
     )
-    result["controlled_pullback"] = (
-        result["pullback"].le(config.pullback_max)
-        & result["no_deep_pullback_since_high"]
-    )
+    result["controlled_pullback"] = _conditions["controlled_pullback"].mask(result)
     result["high_250_close"] = highest_value(close, config.price_high_lookback)
     result["price_position_250"] = safe_ratio(close, result["high_250_close"])
-    result["near_250_high"] = result["price_position_250"].gt(
-        config.price_position_250_min
-    )
+    result["near_250_high"] = _conditions["near_250_high"].mask(result)
     result["ma20_distance"] = safe_ratio(close, result["ma20"])
-    result["near_ma20"] = result["ma20_distance"].lt(config.ma20_distance_max)
+    result["near_ma20"] = _conditions["near_ma20"].mask(result)
 
     for label, values, ma in (
         ("close_below_ma20_count", close, result["ma20"]),
@@ -325,42 +577,21 @@ def calculate_blue_diamond_features(
         result[label] = rolling_count(values.lt(ma), _STRUCTURE_WINDOW).where(
             rolling_every(values.notna() & ma.notna(), _STRUCTURE_WINDOW)
         )
-    result["strong_ma_structure"] = (
-        result["close_below_ma20_count"].le(config.max_close_below_ma20_days)
-        & result["close_below_ma10_count"].le(config.max_close_below_ma10_days)
-        & (
-            result["low_below_ma20_count"].le(config.max_low_below_ma20_days)
-            | result["rps50"].ge(config.rps50_super_strong)
-        )
-    )
-    result["long_term_trend"] = (
-        result["ma50"].gt(result["ma120"])
-        & result["ma50"].gt(result["ma200"])
-        & result["ma50"].gt(result["ma250"])
-    )
+    result["strong_ma_structure"] = _conditions["strong_ma_structure"].mask(result)
+    result["long_term_trend"] = _conditions["long_term_trend"].mask(result)
     turnover = calculate_turnover_columns(result)
     result["market_cap_available"] = turnover["turnover_available"]
     result["dollar_volume"] = turnover["dollar_volume"]
     result["turnover"] = turnover["turnover"]
-    result["normal_turnover"] = result["market_cap_available"] & result["turnover"].lt(
-        config.turnover_max
-    )
+    result["normal_turnover"] = _conditions["normal_turnover"].mask(result)
     result["price_available"] = result["adjusted_ohlc_valid"]
     result["history_session_count"] = np.arange(1, len(result) + 1)
     result["history_sufficient"] = rolling_every(
         result["adjusted_ohlc_valid"], config.required_price_rows
     )
-    result["core_signal"] = (
-        result["controlled_pullback"]
-        & result["near_250_high"]
-        & result["extreme_rps"]
-        & result["near_ma20"]
-        & result["strong_ma_structure"]
-        & result["long_term_trend"]
-        & result["history_sufficient"]
-    )
-    result["signal"] = result["core_signal"] & (
-        result["normal_turnover"] if apply_turnover_filter else True
+    result["core_signal"] = _conditions["core_signal"].mask(result)
+    result["signal"] = (_root if apply_turnover_filter else _root.children[0]).mask(
+        result
     )
     result["setup"] = result["signal"]
     result["status"] = np.select(
@@ -380,6 +611,7 @@ def calculate_blue_diamond_features(
     )
     for column in BOOLEAN_COLUMNS:
         result[column] = result[column].fillna(False).astype("bool")
+    set_condition_tree(result, _root if apply_turnover_filter else _root.children[0])
     return result
 
 

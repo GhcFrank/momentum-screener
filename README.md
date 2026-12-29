@@ -27,6 +27,8 @@ Sidebar 顶部可切换 **Stock Search**：无需 Signal CSV，输入本地保�
 Historical Price Data。默认日期取本地 marketData manifest 的最新 session；图表默认
 显示前一年至查询日。两个模式分别保留输入及研究状态，搜索不会修改 Notebook。
 日期规则、缓存、缺失数据及未来 RPS 历史曲线扩展点见 [Stock Search 文档](docs/stock-search.md)。
+图表下方的 **Evaluate Signals** 可诊断全部已注册策略，展开查看 AND/OR 条件、
+阈值差距、阻塞原因和数据缺失；Core 不要求市值，结果仅在按钮触发时计算。
 
 Ticker 表还动态显示 **40D DD / 40D Gain / 120D DD / 120D Gain**：以信号当日原始
 Close 为基准，读取之后最多 40/120 个可用 ticker 交易日的 Low 最小值与 High 最大值，

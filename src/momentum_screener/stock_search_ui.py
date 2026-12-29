@@ -15,6 +15,7 @@ from momentum_screener.market_cap_storage import MarketCapStorageError
 from momentum_screener.prices import DEFAULT_OUTPUT_ROOT
 from momentum_screener.research_charts import build_price_volume_figure
 from momentum_screener.rps_storage import RpsStorageError
+from momentum_screener.signal_diagnostics_ui import render_signal_diagnostics
 from momentum_screener.signal_ui_data import (
     clip_price_window,
     load_company_metadata_for_ui,
@@ -201,6 +202,7 @@ def render_stock_search() -> None:
         # Clear before validation: a failed new request must never inherit the
         # last ticker's result. Editable form values are not result identity.
         st.session_state.pop("stock_search_query", None)
+        st.session_state.pop("stock_signal_diagnostics", None)
         st.session_state.pop("stock_search_error", None)
         try:
             ticker = normalize_search_ticker(ticker_input)
@@ -269,6 +271,7 @@ def render_stock_search() -> None:
     except _READ_ERRORS as exc:
         st.error(f"Unable to assemble snapshot for {ticker} on {session}: {exc}")
         render_stock_price_history(prices, ticker, session)
+        render_signal_diagnostics(ticker, session)
         return
     render_stock_snapshot(snapshot, requested_date)
     if not snapshot.has_data and prices.empty:
@@ -278,3 +281,4 @@ def render_stock_search() -> None:
     else:
         st.session_state["stock_search_last_successful_query"] = query
     render_stock_price_history(prices, ticker, session)
+    render_signal_diagnostics(ticker, session)

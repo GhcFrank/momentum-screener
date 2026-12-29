@@ -74,9 +74,61 @@ fingerprints 作为 range cache identity。沿用 storage 的 `date` 字段和 R
 新增独立 RPS chart builder/render component，即可使用现有 `PriceWindow` 和 Actual Session，
 添加 0–100 Y-axis、87 reference line，并为共享时间轴或同步缩放保留同一日期窗口。
 
+## Signal Diagnostics
+
+在 Search 后点击图表下方的 **Evaluate Signals**。汇总列出历史策略 registry 中的
+全部策略，分别展示 canonical signal、诊断状态、阻塞条件及缺失信息。展开策略可查看
+完整 AND/OR 层级、实际值、比较符、阈值、单位和可计算的差距。
+**All Conditions / Blocking / Unavailable** 仅过滤显示，不重新计算。
+
+当前支持 Blue Diamond、Daily Watch 3 的正式版与 Core、Trend Reacceleration、
+Trend Reacceleration Entry，以及 Monthly Reversal。未来 registry 中没有诊断定义的
+策略明确显示 `Diagnostics not implemented`，不静默遗漏。
+
+- `strategy_conditions.py` 描述规范条件树；策略本身使用这些定义生成原有 masks。
+  技术指标、策略版本、参数、默认选择及 CSV 列保持原样。复杂滚动模式复用现有布尔
+  特征，附窗口说明与可用性信息，不虚构价格预测或数值差距。
+- `signal_diagnostics.py` 是无 Streamlit 的研究 API：
+
+  ```python
+  from datetime import date
+  from momentum_screener.signal_diagnostics import evaluate_stock_signals
+
+  result = evaluate_stock_signals("AAPL", date(2026, 9, 3))
+  # 可选 strategy_ids=["blue_diamond_core", "trend_reacceleration_entry"]
+  # 可选 prices_root、rps_root、market_cap_root 指向其他本地数据目录。
+  ```
+
+- 一次评估按 registry 的最大 warmup 读取一个 ticker 的价格历史及 persisted RPS
+  历史，各一次调用；保留首个 warmup 年的全部观测以兼容既有策略 loader 的稀疏历史
+  规则。只消费 effective session 及以前的数据。Market Cap 仅精确匹配当日。
+  三对策略分别复用基础技术计算，不调用有自动 RPS 回退的历史 wrapper。
+- canonical signal 保留原有缺失时的二值行为；诊断独立区分 `PASS`、`FAIL`、
+  `UNAVAILABLE`、`NOT APPLICABLE` 和 `ERROR`。缺少 exact-date RPS、`-1`、
+  价格、warmup 或市值不冒充低分失败；Core 的 turnover 明确为不适用。
+- AND 的明确失败优先于缺失；OR 任一分支通过即通过。已通过 OR 的失败分支不是
+  根信号 blocker。完整视图仍显示其状态；过滤视图省略已通过分支中的无关缺失。
+- Entry 保留前一个 **ticker observation** 的 shift 语义，同时说明与前一 XNYS
+  session 是否有间隔。Monthly 展示 FYX1–FYX7、YXFZ、触发日期和观测年龄。
+  当前实现要求当天 YXFZ 且此前 14 个 ticker observations 没有 YXFZ；15 行窗口
+  用于抑制重复触发，**不是让旧触发持续生效**。
+- 每个策略的异常独立记录日志。共享来源的异常单独提示，不阻断无关 Core 策略。
+  缺少 exact-session 价格时返回不可用，不代用之前观测。
+- 小型诊断结果保留在当前浏览器 session。ticker、effective session、策略版本、
+  配置、callable，以及价格/RPS/市值 manifest 和相关 partition 的文件标识变化时失效。
+  重新计算只由按钮触发；不新增诊断数据库或 CSV，不修改任何源数据。
+
+页面标明 **Current strategy definitions applied to historical local data.**，这不是
+对历史实际生成或已发送信号的复原保证。RPS reader 仍会完整读取/校验相关年度
+partitions，此处只最小化调用次数，未重构 RPS storage。复杂模式的 gap 留空；数值
+ratio 的 gap 用百分点，RPS 用分数点；严格不等式在相等时仍为失败。
+
 ## 验证
 
 `tests/test_stock_search.py` 使用临时 Parquet/manifest 和 Streamlit AppTest，验证
 独立打开、日期解析、缺口、RPS、无前视、来源隔离、模式切换及缓存失效。
 共享组件回归使用现有 signal UI/data、Notebook、strategy data、RPS storage 和
 MarketCap tests。测试不下载行情、不刷新真实数据。
+`tests/test_signal_diagnostics.py` 覆盖七策略 canonical parity、OR blocker、缺失值、
+Core 无市值、Entry shift、Monthly 窗口、未来数据隔离、共享读取、来源/策略异常及
+Streamlit 显式触发和缓存失效；修改的策略另运行既有条件与历史筛选回归。
