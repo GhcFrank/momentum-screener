@@ -8,7 +8,7 @@ import logging
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from momentum_screener.dataset_identity import validate_universe_identity
 from momentum_screener.prices import (
     DEFAULT_OUTPUT_ROOT,
     DEFAULT_UNIVERSE,
@@ -118,12 +119,15 @@ def validate_market_cap_manifest(payload: object) -> dict[str, Any]:
         year = str(date.fromisoformat(session).year)
         if not isinstance(info, Mapping):
             raise MarketCapStorageError("Invalid MarketCap snapshot metadata")
+        requested = info.get("requested_ticker_count")
         stored = info.get("stored_ticker_count")
         if (
-            type(stored) is not int
-            or not 0 <= stored <= count
-            or info.get("requested_ticker_count") != count
-            or info.get("missing_ticker_count") != count - stored
+            type(requested) is not int
+            or requested <= 0
+            or type(stored) is not int
+            or not 0 <= stored <= requested
+            or type(info.get("missing_ticker_count")) is not int
+            or info.get("missing_ticker_count") != requested - stored
             or datetime.fromisoformat(info["observed_at"]).utcoffset() is None
         ):
             raise MarketCapStorageError(
@@ -188,12 +192,13 @@ def _read_partition(path: Path, year: int) -> pd.DataFrame:
 def validate_market_cap_dataset(
     root: Path = DEFAULT_MARKET_CAP_ROOT, *, universe_path: Path = DEFAULT_UNIVERSE
 ) -> dict[str, Any]:
+    """Validate observed history independently of today's active Universe.
+
+    Legacy Universe fields describe the last refresh, not the membership of all
+    historical snapshots. Each snapshot supplies its own coverage denominator.
+    ``universe_path`` remains accepted for existing callers.
+    """
     manifest = load_market_cap_manifest(root)
-    universe = load_universe(universe_path)
-    if manifest["universe_sha256"] != universe_sha256(universe) or manifest[
-        "universe_ticker_count"
-    ] != len(universe):
-        raise MarketCapStorageError("MarketCap Universe identity mismatch")
     observed: dict[str, int] = {}
     for year, asset in manifest["assets"].items():
         path = resolve_local_asset_path(root, asset["local_path"])
@@ -203,10 +208,8 @@ def validate_market_cap_dataset(
         ):
             raise MarketCapStorageError("MarketCap partition size/hash mismatch")
         rows = _read_partition(path, int(year))
-        if len(rows) != manifest["partition_row_counts"][year] or not set(
-            rows["ticker"]
-        ).issubset(universe):
-            raise MarketCapStorageError("MarketCap partition count/ticker mismatch")
+        if len(rows) != manifest["partition_row_counts"][year]:
+            raise MarketCapStorageError("MarketCap partition row count mismatch")
         observed.update(
             {day.isoformat(): len(group) for day, group in rows.groupby("date")}
         )
@@ -229,15 +232,12 @@ def refresh_market_cap_snapshot(
     now: datetime | None = None,
     fetch_func: Callable[[Sequence[str]], Mapping[str, int]] = fetch_market_caps,
 ) -> dict[str, Any]:
-    """Refresh the target snapshot and recent missing provider observations.
+    """Observe caps only for the latest settled price session and active tickers.
 
-    A snapshot is an observation made at observed_at, labelled by the successful
-    price session. It is not an estimate of historical caps or exact closing cap.
-    Previously stored values are never copied between sessions. Within the rolling
-    calendar-day window, a fresh provider value can fill an observation that was
-    previously missing; established observations are retained. The target session
-    is always replaced by the current provider response. A stale/future manifest
-    is rejected before contacting Yahoo.
+    Today's provider response cannot recover a missing historical observation.
+    Retrying the same session updates successful values while preserving earlier
+    successes where the provider now fails. ``refresh_calendar_days`` remains a
+    deprecated compatibility option; it never causes historical cap backfilling.
     """
 
     if refresh_calendar_days < 0:
@@ -251,10 +251,12 @@ def refresh_market_cap_snapshot(
         )
     universe = load_universe(universe_path)
     identity = universe_sha256(universe)
-    if price_manifest["universe_sha256"] != identity or price_manifest[
-        "universe_ticker_count"
-    ] != len(universe):
-        raise MarketCapStorageError("Price and MarketCap Universe identity mismatch")
+    try:
+        validate_universe_identity(price_manifest, universe)
+    except ValueError as exc:
+        raise MarketCapStorageError(
+            "Price and active Universe identity mismatch"
+        ) from exc
     previous = None
     if (root / MARKET_CAP_MANIFEST_NAME).exists():
         previous = validate_market_cap_dataset(root, universe_path=universe_path)
@@ -278,75 +280,58 @@ def refresh_market_cap_snapshot(
             columns=MARKET_CAP_SCHEMA.names,
         )
     )
-    refresh_start = session - timedelta(days=refresh_calendar_days)
     snapshots = dict(previous["snapshots"]) if previous else {}
-    refresh_sessions = tuple(
-        sorted(
-            {
-                session,
-                *(
-                    date.fromisoformat(value)
-                    for value in snapshots
-                    if refresh_start <= date.fromisoformat(value) <= session
-                ),
-            }
+    partition_path = _partition_path(root, session.year)
+    rows = (
+        _read_partition(partition_path, session.year)
+        if partition_path.exists()
+        else target_rows.iloc[:0].copy()
+    )
+    existing = rows.loc[rows["date"].eq(session)].copy()
+    refreshed = _normalize(
+        pd.concat(
+            [
+                existing.loc[~existing["ticker"].isin(target_rows["ticker"])],
+                target_rows,
+            ],
+            ignore_index=True,
         )
     )
-    years = tuple(sorted({value.year for value in refresh_sessions}))
-    partition_rows = {
-        year: (
-            _read_partition(_partition_path(root, year), year)
-            if _partition_path(root, year).exists()
-            else target_rows.iloc[:0].copy()
-        )
-        for year in years
+    # Same-day Universe changes can retire a ticker whose observation must remain.
+    # Preserve its historical coverage denominator while requesting only active ones.
+    prior_requested = snapshots.get(session.isoformat(), {}).get(
+        "requested_ticker_count", 0
+    )
+    retired_stored = len(set(refreshed["ticker"]).difference(universe))
+    requested = max(prior_requested, len(universe) + retired_stored)
+    missing_for_session = sorted(set(universe).difference(refreshed["ticker"]))
+    missing_rows = [
+        (session, ticker, "missing_or_invalid_yahoo_market_cap")
+        for ticker in missing_for_session
+    ]
+    target_info = {
+        "requested_ticker_count": requested,
+        "stored_ticker_count": len(refreshed),
+        "missing_ticker_count": requested - len(refreshed),
+        "observed_at": observed_at.isoformat(),
     }
-    refreshed_rows: dict[date, pd.DataFrame] = {}
-    missing_rows: list[tuple[date, str, str]] = []
-    for refresh_session in refresh_sessions:
-        existing = partition_rows[refresh_session.year]
-        existing = existing.loc[existing["date"].eq(refresh_session)].copy()
-        if refresh_session == session:
-            refreshed = target_rows
-        else:
-            additions = target_rows.loc[
-                ~target_rows["ticker"].isin(existing["ticker"])
-            ].assign(date=refresh_session)
-            refreshed = _normalize(pd.concat([existing, additions], ignore_index=True))
-        refreshed_rows[refresh_session] = refreshed
-        missing_for_session = sorted(set(universe).difference(refreshed["ticker"]))
-        missing_rows.extend(
-            (refresh_session, ticker, "missing_or_invalid_yahoo_market_cap")
-            for ticker in missing_for_session
-        )
-        snapshots[refresh_session.isoformat()] = {
-            "requested_ticker_count": len(universe),
-            "stored_ticker_count": len(refreshed),
-            "missing_ticker_count": len(missing_for_session),
-            "observed_at": observed_at.isoformat(),
-        }
-
-    updated_partitions: dict[int, pd.DataFrame] = {}
-    for year, rows in partition_rows.items():
-        refreshed_dates = {value for value in refresh_sessions if value.year == year}
-        replacement = [refreshed_rows[value] for value in sorted(refreshed_dates)]
-        updated_partitions[year] = _normalize(
+    snapshots[session.isoformat()] = target_info
+    updated_partitions = {
+        session.year: _normalize(
             pd.concat(
-                [rows.loc[~rows["date"].isin(refreshed_dates)], *replacement],
-                ignore_index=True,
+                [rows.loc[~rows["date"].eq(session)], refreshed], ignore_index=True
             )
         )
-
-    target_info = snapshots[session.isoformat()]
-    requested_observation_count = len(refresh_sessions) * len(universe)
-    stored_observation_count = sum(len(rows) for rows in refreshed_rows.values())
-    missing_observation_count = requested_observation_count - stored_observation_count
+    }
+    requested_observation_count = len(universe)
+    stored_observation_count = len(set(refreshed["ticker"]).intersection(universe))
+    missing_observation_count = len(missing_for_session)
     LOGGER.info(
         "MarketCap refresh %s..%s sessions=%d requested=%d stored=%d missing=%d; "
         "target tickers requested=%d stored=%d missing=%d",
-        refresh_start.isoformat(),
         session.isoformat(),
-        len(refresh_sessions),
+        session.isoformat(),
+        1,
         requested_observation_count,
         stored_observation_count,
         missing_observation_count,
@@ -389,6 +374,7 @@ def refresh_market_cap_snapshot(
             "total_row_count": sum(counts.values()),
             "partition_row_counts": counts,
             "assets": assets,
+            "universe_binding": "snapshot_coverage",
             "universe_sha256": identity,
             "universe_ticker_count": len(universe),
             "updated_at": observed_at.isoformat(),
@@ -400,22 +386,24 @@ def refresh_market_cap_snapshot(
             staging / MISSING_TICKERS_NAME, index=False
         )
         backup = root.parent / f".market-cap-backup-{uuid.uuid4().hex}"
+
+        def validate_installed() -> None:
+            validate_market_cap_dataset(root, universe_path=universe_path)
+
         replace_files_transactionally(
             root,
             staging,
             [*paths, MISSING_TICKERS_NAME, MARKET_CAP_MANIFEST_NAME],
             backup_root=backup,
-            validate_after=lambda: validate_market_cap_dataset(
-                root, universe_path=universe_path
-            ),
+            validate_after=validate_installed,
         )
         remove_owned_tree(backup, parent=root.parent, prefix=".market-cap-backup-")
     return {
         "success": True,
         "snapshot_date": session.isoformat(),
-        "refresh_start": refresh_start.isoformat(),
+        "refresh_start": session.isoformat(),
         "refresh_end": session.isoformat(),
-        "refreshed_session_count": len(refresh_sessions),
+        "refreshed_session_count": 1,
         "requested_observation_count": requested_observation_count,
         "stored_observation_count": stored_observation_count,
         "missing_observation_count": missing_observation_count,
@@ -472,8 +460,8 @@ def get_market_cap(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Refresh MarketCap for the latest settled price session and retry "
-            "missing observations from the recent calendar-day window."
+            "Observe MarketCap for the latest settled price session; existing "
+            "historical snapshots are preserved."
         )
     )
     parser.add_argument("command", choices=["refresh", "validate"])
@@ -484,7 +472,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--refresh-calendar-days",
         type=int,
         default=DEFAULT_REFRESH_CALENDAR_DAYS,
-        help="retry missing observations this many calendar days before the target",
+        help="deprecated compatibility option; historical dates are never filled",
     )
     parser.add_argument("--result-json", type=Path)
     args = parser.parse_args(argv)

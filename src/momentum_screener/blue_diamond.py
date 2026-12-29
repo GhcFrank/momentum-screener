@@ -643,7 +643,10 @@ def calculate_blue_diamond_history(
     )
     sessions = sessions_in_range(start, end)
     caps = load_strategy_market_cap(
-        sessions, root=market_cap_root, universe_path=universe_path
+        sessions,
+        root=market_cap_root,
+        universe_path=universe_path,
+        allow_missing_snapshots=not apply_turnover_filter,
     )
     rps_rows = load_or_calculate_rps(
         sessions,
@@ -747,7 +750,10 @@ def screen_blue_diamond(
     requested = coerce_session_date(as_of_date, lookbacks=BLUE_DIAMOND_RPS_LOOKBACKS)
     if market_cap_rows is None:
         caps = load_strategy_market_cap(
-            (requested,), root=market_cap_root, universe_path=universe_path
+            (requested,),
+            root=market_cap_root,
+            universe_path=universe_path,
+            allow_missing_snapshots=not apply_turnover_filter,
         )
         universe = load_universe(universe_path)
     else:

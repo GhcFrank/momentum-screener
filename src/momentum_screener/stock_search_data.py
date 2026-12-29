@@ -15,6 +15,7 @@ import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 
+from momentum_screener.generation_context import require_no_incomplete_activation
 from momentum_screener.local_price_data import LocalFile, require_unchanged_files
 from momentum_screener.market_cap_storage import (
     DEFAULT_MARKET_CAP_ROOT,
@@ -62,6 +63,7 @@ def normalize_search_ticker(value: object) -> str:
 
 def load_search_coverage(source: LocalFile) -> SearchCoverage:
     """Read committed marketData bounds, guarded by a manifest cache identity."""
+    require_no_incomplete_activation(Path(source.path).parent.parent.parent)
     require_unchanged_files((source,))
     manifest = load_manifest(Path(source.path))
     result = SearchCoverage(

@@ -57,6 +57,15 @@ from momentum_screener.daily_watch_3 import (
     calculate_daily_watch_3_features,
     daily_watch_3_rps_mask,
 )
+from momentum_screener.dataset_identity import (
+    require_runtime_identity,
+    validate_universe_identity,
+)
+from momentum_screener.generation_context import (
+    generation_fingerprint,
+    generation_signal_root,
+    require_no_incomplete_activation,
+)
 from momentum_screener.market_cap_storage import DEFAULT_MARKET_CAP_ROOT
 from momentum_screener.monthly_reversal import (
     MONTHLY_REVERSAL_LOAD_SESSIONS,
@@ -70,7 +79,6 @@ from momentum_screener.prices import (
     DEFAULT_UNIVERSE,
     PriceBackfillError,
     load_universe,
-    universe_sha256,
 )
 from momentum_screener.rps import RpsError
 from momentum_screener.rps_storage import DEFAULT_RPS_ROOT, RpsStorageError
@@ -383,16 +391,13 @@ def run_historical_screening(
     requested_end = (
         None if end_date is None or end_date == "latest" else _date(end_date)
     )
+    require_no_incomplete_activation(prices_root.parent.parent)
     manifest = load_manifest(prices_root / "manifest.json")
     sessions = _resolve_sessions(requested_start, requested_end, manifest)
     universe = load_universe(universe_path)
-    universe_hash = universe_sha256(universe)
-    if manifest["universe_sha256"] != universe_hash or manifest[
-        "universe_ticker_count"
-    ] != len(universe):
-        raise HistoricalScreeningError(
-            "Price manifest does not match the requested Universe"
-        )
+    validate_universe_identity(manifest, universe)
+    require_runtime_identity(manifest, universe_path)
+    universe_hash = str(manifest["universe_sha256"])
 
     caps = None
     if any(item.requires_market_cap for item in selected):
@@ -503,6 +508,7 @@ def run_historical_screening(
                     )
                 continue
             if item.requires_market_cap:
+                assert caps is not None
                 inputs = ticker_rows.merge(
                     caps.loc[caps["ticker"].eq(ticker)],
                     on=["date", "ticker"],
@@ -544,7 +550,9 @@ def run_historical_screening(
             "config_json": config_json,
             "config_hash": hashlib.sha256(config_json.encode()).hexdigest(),
             "universe_hash": universe_hash,
-            "input_fingerprint": None,
+            "input_fingerprint": (
+                generation_fingerprint(manifest) if manifest.get("rebuild_id") else None
+            ),
             "data_mode": DATA_MODE,
         }
         for column, value in metadata.items():
@@ -568,6 +576,7 @@ def run_historical_screening(
             "config_hash": metadata["config_hash"],
         }
         if item.requires_market_cap:
+            assert caps is not None
             summaries[item.strategy_id] = {
                 **summaries[item.strategy_id],
                 "market_cap_available_count": len(caps),
@@ -575,7 +584,9 @@ def run_historical_screening(
                 - len(caps),
                 "market_cap_session_counts": caps.attrs["session_counts"],
             }
-    root = DEFAULT_SIGNAL_ROOT if output_store is None else Path(output_store)
+    root = generation_signal_root(
+        DEFAULT_SIGNAL_ROOT if output_store is None else Path(output_store), manifest
+    )
     replace_signal_range(
         signals_by_strategy, pd.concat(coverage_frames, ignore_index=True), root=root
     )
@@ -642,11 +653,14 @@ def recompute_signal_context(
                 refresh_streaks=False,
             )
             coverage = get_signal_calendar(
-                result.actual_start, result.actual_end, root=root
+                result.actual_start, result.actual_end, root=result.output_store
             )
             signals = {
                 strategy_id: read_strategy_signals(
-                    strategy_id, result.actual_start, result.actual_end, root=root
+                    strategy_id,
+                    result.actual_start,
+                    result.actual_end,
+                    root=result.output_store,
                 )
                 for strategy_id in strategy_ids
             }

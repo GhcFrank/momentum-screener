@@ -11,6 +11,7 @@ import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 
 import momentum_screener.strategy_data as strategy_data_module
+from momentum_screener.dataset_identity import universe_identity_fields
 from momentum_screener.monthly_reversal import (
     MONTHLY_REVERSAL_REQUIRED_SIGNAL_ROWS,
     calculate_monthly_reversal_features,
@@ -500,6 +501,10 @@ def test_get_rps_rows_prefers_persisted_history_and_injected_current_snapshot(
 ) -> None:
     sessions = (date(2026, 8, 27), date(2026, 8, 28), date(2026, 8, 31))
     universe = ("AAA", "BBB")
+    monkeypatch.setattr(
+        "momentum_screener.rps_storage.load_rps_manifest",
+        lambda _root: universe_identity_fields(universe),
+    )
     rps_root = tmp_path / "rps"
     rps_root.mkdir()
     (rps_root / "manifest.json").write_text("{}", encoding="utf-8")
@@ -543,6 +548,10 @@ def test_get_rps_rows_calculates_only_missing_historical_sessions(
 ) -> None:
     sessions = (date(2026, 8, 27), date(2026, 8, 28), date(2026, 8, 31))
     universe = ("AAA", "BBB")
+    monkeypatch.setattr(
+        "momentum_screener.rps_storage.load_rps_manifest",
+        lambda _root: universe_identity_fields(universe),
+    )
     rps_root = tmp_path / "rps"
     rps_root.mkdir()
     (rps_root / "manifest.json").write_text("{}", encoding="utf-8")

@@ -25,6 +25,10 @@ from momentum_screener import (
     trend_reacceleration,
     trend_reacceleration_entry,
 )
+from momentum_screener.generation_context import (
+    require_no_incomplete_activation,
+    validate_manifest_generations,
+)
 from momentum_screener.historical_screening import (
     SUPPORTED_STRATEGIES,
     HistoricalStrategy,
@@ -422,6 +426,7 @@ def diagnostic_identity(
 ) -> DiagnosticIdentity:
     """Cheap manifest/partition restat identity; never reads price/RPS frames."""
     strategies = _selected(strategy_ids)
+    require_no_incomplete_activation(prices_root.parent.parent)
     count = max(
         max(s.load_sessions, s.required_price_rows + s.prior_rps_rows)
         for s in strategies
@@ -645,6 +650,8 @@ def evaluate_stock_signals(
                     )
                 )
                 continue
+            if source == "rps":
+                validate_manifest_generations(prices_root, rps_root)
             rows = read()
             if rows.empty:
                 issues.append(

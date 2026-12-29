@@ -17,6 +17,7 @@ import momentum_screener.prices as prices_module
 import momentum_screener.release_storage as release_module
 import momentum_screener.storage_manifest as manifest_module
 from momentum_screener import daily_update
+from momentum_screener.dataset_identity import ordered_universe_sha256
 from momentum_screener.prices import (
     COVERAGE_COLUMNS,
     DEFAULT_START,
@@ -136,19 +137,26 @@ def response_for_requested(tickers: Sequence[str]) -> pd.DataFrame:
     return multi_frame(values)
 
 
-def test_load_universe_normalizes_deduplicates_and_preserves_order(
+def test_load_universe_normalizes_and_preserves_order(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "universe.csv"
     path.write_text(
-        "ticker,company_name\n aapl ,Apple\nMSFT,Microsoft\nAAPL,Again\n,Blank\nbrk.b,Berkshire\n",
+        "ticker,company_name\n aapl ,Apple\nMSFT,Microsoft\n,Blank\nbrk.b,Berkshire\n",
         encoding="utf-8",
     )
 
     tickers = load_universe(path)
 
     assert tickers == ("AAPL", "MSFT", "BRK-B")
-    assert universe_sha256(tickers) != universe_sha256(tuple(reversed(tickers)))
+    assert universe_sha256(tickers) == universe_sha256(tuple(reversed(tickers)))
+
+
+def test_load_universe_rejects_normalized_duplicates(tmp_path: Path) -> None:
+    path = tmp_path / "universe.csv"
+    path.write_text("ticker\naapl\nAAPL\n", encoding="utf-8")
+    with pytest.raises(UniverseReadError, match="Duplicate normalized"):
+        load_universe(path)
 
 
 def test_load_universe_missing_file_fails(tmp_path: Path) -> None:
@@ -1377,7 +1385,7 @@ def write_incremental_fixture(
                 "requested_start": "2016-01-01",
                 "actual_min_date": min(sessions).isoformat(),
                 "actual_max_date": max(sessions).isoformat(),
-                "universe_sha256": universe_sha256(tickers),
+                "universe_sha256": ordered_universe_sha256(tickers),
                 "universe_ticker_count": len(tickers),
                 "successful_ticker_count": len(tickers),
                 "no_data_ticker_count": 0,
@@ -1697,7 +1705,7 @@ def test_run_update_identity_mismatch_fails_before_yahoo(tmp_path: Path) -> None
     def forbidden_download(**kwargs: object) -> pd.DataFrame:
         raise AssertionError("identity mismatch must fail before Yahoo")
 
-    with pytest.raises(PriceUpdateError, match="different static Universe"):
+    with pytest.raises(PriceUpdateError, match="identity mismatch"):
         run_update(
             universe_path=universe,
             prices_root=prices_root,

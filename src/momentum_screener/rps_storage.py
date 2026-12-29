@@ -21,6 +21,14 @@ import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
 from momentum_screener.dataset_config import DEFAULT_BACKFILL_START
+from momentum_screener.dataset_identity import (
+    DatasetIdentityError,
+    require_runtime_identity,
+    require_same_generation,
+    runtime_universe_identity,
+    universe_identity_fields,
+    validate_identity_metadata,
+)
 from momentum_screener.prices import (
     DEFAULT_OUTPUT_ROOT as DEFAULT_PRICES_ROOT,
 )
@@ -214,6 +222,10 @@ def validate_rps_manifest(
     if not isinstance(payload, Mapping):
         raise RpsStorageError("RPS manifest must be a JSON object")
     manifest = dict(payload)
+    try:
+        validate_identity_metadata(manifest)
+    except DatasetIdentityError as exc:
+        raise RpsStorageError(str(exc)) from exc
     legacy = manifest.get("schema_version") == "rps_v1"
     if legacy and not allow_legacy:
         raise RpsStorageError(
@@ -335,10 +347,12 @@ def validate_rps_dataset(
 
     manifest = load_rps_manifest(root, allow_legacy=allow_legacy)
     universe = load_universe(universe_path)
-    if manifest["universe_sha256"] != universe_sha256(universe):
-        raise RpsStorageError("RPS manifest Universe hash does not match")
-    if manifest["universe_ticker_count"] != len(universe):
-        raise RpsStorageError("RPS manifest Universe ticker count does not match")
+    try:
+        require_runtime_identity(manifest, universe_path)
+    except DatasetIdentityError as exc:
+        raise RpsStorageError(
+            f"RPS manifest Universe/generation does not match: {exc}"
+        ) from exc
     total = 0
     observed_min: date | None = None
     observed_max: date | None = None
@@ -382,6 +396,7 @@ def _manifest_for_partitions(
     universe: tuple[str, ...],
     partitions: Mapping[int, tuple[Path, int]],
     previous: Mapping[str, Any] | None = None,
+    identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     years = sorted(partitions)
     dates_by_year = {
@@ -391,7 +406,7 @@ def _manifest_for_partitions(
     actual_min = min(min(values) for values in dates_by_year.values())
     latest = max(max(values) for values in dates_by_year.values())
     now = _utc_now_iso()
-    return {
+    payload = {
         "schema_version": RPS_SCHEMA_VERSION,
         "completed": True,
         "created_at_utc": (
@@ -410,6 +425,26 @@ def _manifest_for_partitions(
             str(year): _asset_record(partitions[year][0], year) for year in years
         },
     }
+    payload.update(
+        identity
+        or (
+            {
+                key: previous[key]
+                for key in (
+                    "universe_sha256",
+                    "universe_ticker_count",
+                    "universe_hash_version",
+                    "rebuild_id",
+                )
+                if key in previous
+            }
+            if previous is not None
+            else universe_identity_fields(universe)
+        )
+    )
+    if previous is not None and "requested_start" in previous:
+        payload["requested_start"] = previous["requested_start"]
+    return payload
 
 
 def persist_rps_snapshot(
@@ -436,10 +471,25 @@ def persist_rps_snapshot(
     manifest_path = root / RPS_MANIFEST_NAME
     if manifest_path.exists():
         previous = load_rps_manifest(root)
-        if previous["universe_sha256"] != universe_sha256(universe):
-            raise RpsStorageError("Existing RPS dataset uses a different Universe")
+        try:
+            require_runtime_identity(previous, universe_path)
+        except DatasetIdentityError as exc:
+            raise RpsStorageError(
+                f"Existing RPS dataset uses a different Universe/generation: {exc}"
+            ) from exc
         for year, count in previous["partition_row_counts"].items():
-            existing_partitions[int(year)] = (_partition_path(root, int(year)), count)
+            path = _partition_path(root, int(year))
+            try:
+                validate_asset_size_and_hash(path, previous["assets"][year])
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise RpsStorageError(
+                    f"Existing RPS asset integrity failed for {year}: {exc}"
+                ) from exc
+            if pq.ParquetFile(path).metadata.num_rows != count:
+                raise RpsStorageError(
+                    f"Existing RPS partition row count differs from manifest: {year}"
+                )
+            existing_partitions[int(year)] = (path, count)
     elif root.exists() and any(root.iterdir()):
         raise RpsStorageError("Non-empty RPS root has no valid manifest")
 
@@ -463,6 +513,7 @@ def persist_rps_snapshot(
             universe=universe,
             partitions=existing_partitions,
             previous=previous,
+            identity=runtime_universe_identity(universe_path),
         )
         validate_rps_manifest(manifest)
         write_json_atomically(staging / RPS_MANIFEST_NAME, manifest)
@@ -533,9 +584,19 @@ def read_rps_history(
     frames: list[pd.DataFrame] = []
     for year in sorted(years):
         path = _partition_path(root, year)
-        validate_rps_partition(
+        try:
+            validate_asset_size_and_hash(path, manifest["assets"][str(year)])
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RpsStorageError(
+                f"RPS asset integrity failed for {year}: {exc}"
+            ) from exc
+        count = validate_rps_partition(
             path, expected_year=year, lookbacks=manifest["lookbacks"]
         )
+        if count != manifest["partition_row_counts"][str(year)]:
+            raise RpsStorageError(
+                f"RPS partition row count differs from manifest: {year}"
+            )
         frame = pq.read_table(path).to_pandas()
         frame["date"] = frame["date"].map(
             lambda value: value.date() if isinstance(value, pd.Timestamp) else value
@@ -624,7 +685,7 @@ def calculate_rps_history(
         raise RpsStorageError("Historical prices contain duplicate date/ticker keys")
     calendar = xcals.get_calendar(RPS_CALENDAR_NAME)
     sessions = calendar.sessions_in_range(
-        pd.Timestamp(min(prices["date"])), pd.Timestamp(end_date)
+        pd.Timestamp(min(min(prices["date"]), start_date)), pd.Timestamp(end_date)
     )
     session_dates = pd.Index([value.date() for value in sessions], name="date")
     panel = prices.pivot(index="date", columns="ticker", values=RPS_PRICE_FIELD)
@@ -738,10 +799,28 @@ def backfill_rps_history(
     prices_root: Path = DEFAULT_PRICES_ROOT,
     root: Path = DEFAULT_RPS_ROOT,
     universe_path: Path = DEFAULT_UNIVERSE,
+    rebuild_id: str | None = None,
 ) -> dict[str, Any]:
     """Build complete historical RPS from one in-memory price panel."""
 
     price_manifest = load_price_manifest(prices_root / "manifest.json")
+    try:
+        require_runtime_identity(price_manifest, universe_path)
+    except DatasetIdentityError as exc:
+        raise RpsStorageError(
+            f"Prices identity is invalid for RPS backfill: {exc}"
+        ) from exc
+    if rebuild_id is not None and price_manifest.get("rebuild_id") != rebuild_id:
+        raise RpsStorageError("RPS backfill must use this rebuild's Prices dataset")
+    if price_manifest.get("rebuild_id") is not None:
+        from momentum_screener.prices import validate_backfill_dataset
+
+        validate_backfill_dataset(prices_root, universe_path=universe_path)
+    else:
+        for asset in price_manifest.get("assets", {}).values():
+            validate_asset_size_and_hash(
+                resolve_local_asset_path(prices_root, asset["local_path"]), asset
+            )
     target_end = (
         date.fromisoformat(str(price_manifest["latest_session"]))
         if end_date is None
@@ -749,6 +828,8 @@ def backfill_rps_history(
     )
     if start_date > target_end:
         raise RpsStorageError("Backfill start_date cannot be after end_date")
+    if target_end > date.fromisoformat(str(price_manifest["latest_session"])):
+        raise RpsStorageError("RPS cannot extend beyond validated Prices")
     universe = load_universe(universe_path)
     price_rows = _read_slim_price_history(
         prices_root=prices_root,
@@ -777,11 +858,20 @@ def backfill_rps_history(
         previous = (
             load_rps_manifest(root) if (root / RPS_MANIFEST_NAME).is_file() else None
         )
+        if previous is not None:
+            try:
+                require_same_generation(price_manifest, previous)
+            except DatasetIdentityError as exc:
+                raise RpsStorageError(
+                    "Use an isolated empty RPS root for a new rebuild"
+                ) from exc
         manifest = _manifest_for_partitions(
             universe=universe,
             partitions=partitions,
             previous=previous,
+            identity=runtime_universe_identity(universe_path),
         )
+        manifest["requested_start"] = start_date.isoformat()
         validate_rps_manifest(manifest)
         write_json_atomically(staging / RPS_MANIFEST_NAME, manifest)
         relative_paths = [
@@ -842,8 +932,13 @@ def migrate_rps_history(
         }
     prices = load_price_manifest(prices_root / "manifest.json")
     universe = load_universe(universe_path)
-    if prices["universe_sha256"] != universe_sha256(universe):
-        raise RpsStorageError("Migration price Universe differs from RPS Universe")
+    try:
+        require_runtime_identity(prices, universe_path)
+        require_same_generation(prices, previous)
+    except DatasetIdentityError as exc:
+        raise RpsStorageError(
+            "Migration price Universe/generation differs from RPS Universe"
+        ) from exc
     if (
         prices["latest_session"] < previous["latest_session"]
         or prices["requested_start"] > previous["actual_min_date"]
@@ -904,6 +999,10 @@ def migrate_rps_history(
         write_json_atomically(staging / RPS_MANIFEST_NAME, manifest)
         validate_rps_dataset(staging, universe_path=universe_path)
         archive = root.parent / f".rps-v1-archive-{uuid.uuid4().hex}"
+
+        def validate_migrated() -> None:
+            validate_rps_dataset(root, universe_path=universe_path)
+
         replace_files_transactionally(
             root,
             staging,
@@ -912,9 +1011,7 @@ def migrate_rps_history(
                 RPS_MANIFEST_NAME,
             ],
             backup_root=archive,
-            validate_after=lambda: validate_rps_dataset(
-                root, universe_path=universe_path
-            ),
+            validate_after=validate_migrated,
         )
     return {
         "success": True,

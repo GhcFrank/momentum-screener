@@ -31,6 +31,14 @@ import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import yfinance as yf  # type: ignore[import-untyped]
 
 from momentum_screener.dataset_config import DEFAULT_BACKFILL_START
+from momentum_screener.dataset_identity import (
+    DatasetIdentityError,
+    membership_sha256,
+    ordered_universe_sha256,
+    require_runtime_identity,
+    universe_identity_fields,
+    validate_universe_identity,
+)
 from momentum_screener.storage_manifest import (
     COVERAGE_COLUMNS,
     DOWNLOAD_FAILURES_ASSET_NAME,
@@ -43,6 +51,7 @@ from momentum_screener.storage_manifest import (
     UPDATE_MISSING_COLUMNS,
     UPDATE_REPORT_ASSET_NAME,
     build_asset_record,
+    calculate_sha256,
     remove_owned_tree,
     replace_files_transactionally,
     validate_asset_mapping,
@@ -208,9 +217,12 @@ def load_universe(path: Path) -> tuple[str, ...]:
                     raise UniverseReadError(
                         f"Invalid ticker at {path}:{line_number}: {raw_ticker!r}"
                     )
-                if ticker not in seen:
-                    seen.add(ticker)
-                    tickers.append(ticker)
+                if ticker in seen:
+                    raise UniverseReadError(
+                        f"Duplicate normalized ticker at {path}:{line_number}: {ticker}"
+                    )
+                seen.add(ticker)
+                tickers.append(ticker)
     except UnicodeError as exc:
         raise UniverseReadError(
             f"Unable to decode Universe file {path}: {exc}"
@@ -224,10 +236,9 @@ def load_universe(path: Path) -> tuple[str, ...]:
 
 
 def universe_sha256(tickers: Sequence[str]) -> str:
-    """Hash the canonical ticker content used by this run."""
+    """Hash normalized, unique membership independently of input order."""
 
-    canonical_content = "".join(f"{ticker}\n" for ticker in tickers).encode()
-    return hashlib.sha256(canonical_content).hexdigest()
+    return membership_sha256(tickers)
 
 
 def build_batches(
@@ -261,6 +272,8 @@ def build_run_key(
     start_date: date,
     end_exclusive: date,
     schema_version: str = SCHEMA_VERSION,
+    *,
+    rebuild_id: str | None = None,
 ) -> str:
     """Build a stable key from all inputs that define downloaded content."""
 
@@ -270,6 +283,8 @@ def build_run_key(
         "start": start_date.isoformat(),
         "end_exclusive": end_exclusive.isoformat(),
     }
+    if rebuild_id is not None:
+        payload["rebuild_id"] = rebuild_id
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -1090,6 +1105,7 @@ def load_or_create_run_state(
     end_exclusive: date,
     batch_size: int,
     resume: bool,
+    rebuild_id: str | None = None,
 ) -> dict[str, Any]:
     """Load a matching state file or atomically create a new one."""
 
@@ -1103,7 +1119,10 @@ def load_or_create_run_state(
         "start": start_date.isoformat(),
         "end_exclusive": end_exclusive.isoformat(),
         "batch_size": batch_size,
+        "ordered_execution_sha256": ordered_universe_sha256(tickers),
     }
+    if rebuild_id is not None:
+        expected["rebuild_id"] = rebuild_id
 
     if state_path.exists():
         if not resume:
@@ -1118,9 +1137,18 @@ def load_or_create_run_state(
             ) from exc
         if not isinstance(loaded_state, dict):
             raise StagingError(f"Staging state must be a JSON object: {state_path}")
+        # An old state is reusable only after all original ordered inputs match.
+        legacy_without_fingerprint = "ordered_execution_sha256" not in loaded_state
+        comparison = {
+            key: value
+            for key, value in expected.items()
+            if not (legacy_without_fingerprint and key == "ordered_execution_sha256")
+        }
         mismatches = [
-            key for key, value in expected.items() if loaded_state.get(key) != value
+            key for key, value in comparison.items() if loaded_state.get(key) != value
         ]
+        if rebuild_id is None and loaded_state.get("rebuild_id") is not None:
+            mismatches.append("rebuild_id")
         if mismatches:
             raise StagingError(
                 f"Staging state does not match current run for fields: {mismatches}"
@@ -1129,6 +1157,11 @@ def load_or_create_run_state(
             raise StagingError(
                 f"Staging state has invalid batches mapping: {state_path}"
             )
+        if legacy_without_fingerprint:
+            loaded_state["ordered_execution_sha256"] = expected[
+                "ordered_execution_sha256"
+            ]
+            _write_json_atomically(state_path, loaded_state)
         return loaded_state
 
     if staging_dir.exists() and any(staging_dir.iterdir()):
@@ -1175,7 +1208,7 @@ def isolate_incompatible_staging(
         "schema_version": SCHEMA_VERSION,
         "run_key": expected_run_key,
         "universe_path": str(universe_path),
-        "universe_sha256": universe_sha256(tickers),
+        "universe_sha256": ordered_universe_sha256(tickers),
         "tickers": list(tickers),
         "start": start_date.isoformat(),
         "end_exclusive": end_exclusive.isoformat(),
@@ -1292,12 +1325,24 @@ def _process_logical_batch(
             raise StagingError(f"Invalid state entry for batch {key}")
         if raw_entry.get("tickers") != list(tickers):
             raise StagingError(f"Ticker list mismatch for staged batch {key}")
+        if "sha256" in raw_entry or "size_bytes" in raw_entry:
+            if not batch_path.is_file():
+                raise StagingError(f"Staging batch file is missing: {batch_path}")
+            if (
+                raw_entry.get("sha256") != calculate_sha256(batch_path)
+                or raw_entry.get("size_bytes") != batch_path.stat().st_size
+            ):
+                raise StagingError(
+                    f"Staging batch is corrupt or incompatible (size/hash mismatch): {key}"
+                )
         existing_rows = _read_staging_batch(
             batch_path,
             start_date=start_date,
             end_exclusive=end_exclusive,
             allowed_tickers=tickers,
         )
+        if "row_count" in raw_entry and raw_entry["row_count"] != len(existing_rows):
+            raise StagingError(f"Staging batch row count mismatch: {key}")
         raw_statuses = raw_entry.get("statuses")
         raw_attempts = raw_entry.get("attempt_counts")
         raw_errors = raw_entry.get("errors")
@@ -1334,7 +1379,10 @@ def _process_logical_batch(
                 f"Staging data/status mismatch for batch {key}: "
                 f"data={sorted(data_tickers)}, state={sorted(state_successes)}"
             )
-        if bool(raw_entry.get("completed")):
+        strict_rebuild = state.get("rebuild_id") is not None
+        if bool(raw_entry.get("completed")) and not (
+            strict_rebuild and any(status == "no_data" for status in statuses.values())
+        ):
             if any(status == "failed" for status in statuses.values()):
                 raise StagingError(f"Completed batch {key} contains failed tickers")
             LOGGER.info(
@@ -1374,7 +1422,10 @@ def _process_logical_batch(
         invalid_rows_removed=prior_invalid + execution.invalid_rows_removed,
         duplicate_rows_removed=prior_duplicates + execution.duplicate_rows_removed,
     )
-    completed = not any(status == "failed" for status in execution.statuses.values())
+    completed = all(
+        status == "success" or (status == "no_data" and state.get("rebuild_id") is None)
+        for status in execution.statuses.values()
+    )
     write_batch_atomically(
         batch_path,
         execution.rows,
@@ -1386,6 +1437,9 @@ def _process_logical_batch(
         tickers=tickers,
         execution=execution,
         completed=completed,
+    )
+    state["batches"][key].update(
+        sha256=calculate_sha256(batch_path), size_bytes=batch_path.stat().st_size
     )
     completed_batches = {int(value) for value in state["completed_batches"]}
     if completed:
@@ -1638,6 +1692,7 @@ def _manifest(
         "partition_row_counts": dict(partition_row_counts),
         "batch_size": batch_size,
         "completed": completed,
+        **universe_identity_fields(tickers, rebuild_id=state.get("rebuild_id")),
     }
 
 
@@ -1835,13 +1890,11 @@ def validate_backfill_dataset(
     )
     tickers = load_universe(universe_path)
     ticker_set = set(tickers)
-    expected_hash = universe_sha256(tickers)
-    if manifest.get("universe_sha256") != expected_hash:
-        raise DataValidationError(
-            "Manifest Universe hash does not match current Universe"
-        )
-    if manifest.get("universe_ticker_count") != len(tickers):
-        raise DataValidationError("Manifest Universe ticker count is incorrect")
+    try:
+        validate_universe_identity(manifest, tickers)
+    except DatasetIdentityError as exc:
+        raise DataValidationError(str(exc)) from exc
+    expected_hash = str(manifest["universe_sha256"])
     try:
         requested_start = date.fromisoformat(str(manifest["requested_start"]))
         end_exclusive = date.fromisoformat(str(manifest["requested_end_exclusive"]))
@@ -1986,6 +2039,11 @@ def validate_backfill_dataset(
         "target_session": target_session.isoformat() if target_session else None,
         "target_session_ticker_count": target_count,
         "target_session_coverage_ratio": target_ratio,
+        **{
+            key: manifest[key]
+            for key in ("universe_hash_version", "rebuild_id")
+            if key in manifest
+        },
     }
 
 
@@ -2063,13 +2121,22 @@ def run_backfill(
     now: datetime | None = None,
     download_func: DownloadFunction | None = None,
     sleep_func: SleepFunction = time.sleep,
+    target_session: date | None = None,
+    rebuild_id: str | None = None,
 ) -> dict[str, Any]:
     """Run a resumable full-Universe backfill and safely publish the dataset."""
 
     _ensure_output_root_available(output_root)
     if start_date < DEFAULT_START:
         LOGGER.info("Using requested start date before the default: %s", start_date)
-    end_exclusive = calculate_end_exclusive(now)
+    end_exclusive = (
+        target_session + timedelta(days=1)
+        if target_session is not None
+        else calculate_end_exclusive(now)
+    )
+    if target_session is not None:
+        # Reuse the same completed-session and settlement rule as daily updates.
+        determine_target_session(target_date=target_session, now=now)
     if start_date >= end_exclusive:
         raise ValueError(f"start date {start_date} must be before end {end_exclusive}")
     if max_retries < 0:
@@ -2081,8 +2148,9 @@ def run_backfill(
 
     tickers = load_universe(universe_path)
     batches = build_batches(tickers, batch_size)
-    content_hash = universe_sha256(tickers)
-    run_key = build_run_key(tickers, start_date, end_exclusive)
+    identity = universe_identity_fields(tickers, rebuild_id=rebuild_id)
+    content_hash = str(identity["universe_sha256"])
+    run_key = build_run_key(tickers, start_date, end_exclusive, rebuild_id=rebuild_id)
     staging_dir = staging_root / run_key
     state = load_or_create_run_state(
         staging_dir,
@@ -2094,6 +2162,7 @@ def run_backfill(
         end_exclusive=end_exclusive,
         batch_size=batch_size,
         resume=resume,
+        rebuild_id=rebuild_id,
     )
 
     LOGGER.info(
@@ -2956,7 +3025,7 @@ def _build_updated_manifest(
             "actual_max_date": target_session.isoformat(),
             "requested_end_exclusive": (target_session + timedelta(days=1)).isoformat(),
             "universe_path": str(universe_path),
-            "universe_sha256": universe_sha256(tickers),
+            "universe_sha256": existing["universe_sha256"],
             "universe_ticker_count": len(tickers),
             "successful_ticker_count": successful,
             "no_data_ticker_count": no_data,
@@ -3058,16 +3127,12 @@ def run_update(
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     tickers = load_universe(universe_path)
     existing_manifest = _load_existing_manifest_payload(prices_root)
-    current_universe_hash = universe_sha256(tickers)
-    recorded_universe_hash = existing_manifest.get("universe_sha256")
-    if recorded_universe_hash != current_universe_hash:
+    try:
+        require_runtime_identity(existing_manifest, universe_path)
+    except DatasetIdentityError as exc:
         raise PriceUpdateError(
-            "Existing price manifest was built from a different static Universe"
-        )
-    if existing_manifest.get("universe_ticker_count") != len(tickers):
-        raise PriceUpdateError(
-            "Existing price manifest Universe ticker count does not match current Universe"
-        )
+            f"Existing price manifest identity mismatch: {exc}"
+        ) from exc
     dataset_start = _manifest_date(existing_manifest, "requested_start")
     if dataset_start != DEFAULT_START:
         raise PriceUpdateError(

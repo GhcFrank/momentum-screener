@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import date
 
 import pandas as pd
@@ -93,3 +94,61 @@ def test_refresh_fetches_missing_and_force_preserves_good_values_on_failure(
     assert refreshed.loc["AAPL", "updated_at"] == "2026-08-01"
     assert refreshed.loc["NVDA", "industry"] == "Semiconductors"
     assert refreshed.loc["NVDA", "updated_at"] == "2026-09-12"
+    assert result.failed_tickers == ("AAPL",)
+    failures = pd.read_csv(result.failure_report_path)
+    assert failures["ticker"].tolist() == ["AAPL"]
+    assert "temporary Yahoo failure" in failures.iloc[0]["reason"]
+    assert json.loads(result.report_path.read_text())["request_failure_count"] == 1
+
+
+def test_metadata_retains_retired_rows_and_partial_force_response(tmp_path) -> None:
+    universe = tmp_path / "universe.csv"
+    universe.write_text("ticker\nAAA\nNEW\n")
+    output = tmp_path / "ticker_metadata.csv"
+    output.write_text(
+        "ticker,sector,industry,updated_at\n"
+        "AAA,Technology,Software,2026-01-01\n"
+        "OLD,Industrials,Machines,2025-01-01\n"
+    )
+
+    def provider(ticker):
+        if ticker == "NEW":
+            raise TimeoutError("provider unavailable")
+        return {"sector": "New Sector", "industry": ""}
+
+    result = refresh_company_metadata(
+        force=True,
+        universe_path=universe,
+        output_path=output,
+        provider=provider,
+        max_workers=1,
+        request_interval_seconds=0,
+        refreshed_on=date(2026, 9, 12),
+    )
+    rows = load_company_metadata(output).set_index("ticker")
+    assert rows.loc["AAA", "sector"] == "New Sector"
+    assert rows.loc["AAA", "industry"] == "Software"
+    assert rows.loc["OLD", "industry"] == "Machines"
+    assert rows.loc["OLD", "updated_at"] == "2025-01-01"
+    assert rows.loc["NEW", ["sector", "industry"]].isna().all()
+    assert result.universe_count == 2
+    assert result.industry_available_count == 1
+    assert result.missing_industry_count == 1
+
+
+def test_metadata_first_refresh_failure_is_nonblocking_and_reported(tmp_path) -> None:
+    universe = tmp_path / "universe.csv"
+    universe.write_text("ticker\nAAA\n")
+    output = tmp_path / "ticker_metadata.csv"
+    result = refresh_company_metadata(
+        universe_path=universe,
+        output_path=output,
+        provider=lambda _: {},
+        max_workers=1,
+        request_interval_seconds=0,
+    )
+    assert result.request_failure_count == result.missing_sector_count == 1
+    assert result.failed_tickers == ("AAA",)
+    assert not output.exists()
+    assert result.failure_report_path.is_file()
+    assert result.report_path.is_file()

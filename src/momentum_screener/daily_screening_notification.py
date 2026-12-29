@@ -38,6 +38,10 @@ from momentum_screener.daily_watch_3 import (
 )
 from momentum_screener.daily_watch_3 import STRATEGY_NAME as DAILY_WATCH_3_NAME
 from momentum_screener.daily_watch_3 import screen_daily_watch_3
+from momentum_screener.generation_context import (
+    generation_signal_root,
+    validate_prices_rps_pair,
+)
 from momentum_screener.market_cap_storage import DEFAULT_MARKET_CAP_ROOT
 from momentum_screener.monthly_reversal import (
     MONTHLY_REVERSAL_SIGNAL_WINDOW,
@@ -99,6 +103,7 @@ class DailyScreeningNotificationResult(MonthlyReversalNotificationResult):
     daily_watch_3_rps_candidate_count: int
     daily_watch_3_signal_count: int
     daily_watch_3_candidate_tickers: tuple[str, ...]
+    rebuild_id: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         result = MonthlyReversalNotificationResult.as_dict(self)
@@ -118,6 +123,7 @@ class DailyScreeningNotificationResult(MonthlyReversalNotificationResult):
                 "daily_watch_3_candidate_tickers": list(
                     self.daily_watch_3_candidate_tickers
                 ),
+                "rebuild_id": self.rebuild_id,
             }
         )
         return result
@@ -326,6 +332,13 @@ def run_daily_screening_notification(
 
     if dry_run and prepared_email_path is not None:
         raise ValueError("dry_run cannot prepare a persisted notification")
+    manifest, _ = validate_prices_rps_pair(
+        prices_root=prices_root,
+        rps_root=rps_root,
+        universe_path=universe_path,
+        allow_missing_rps=True,
+    )
+    signal_root = generation_signal_root(signal_root, manifest)
     smtp_config = (
         None
         if dry_run or prepared_email_path is not None
@@ -338,7 +351,10 @@ def run_daily_screening_notification(
     )
     LOGGER.info("Daily screening session=%s", session.isoformat())
     market_cap_rows = load_strategy_market_cap(
-        (session,), root=market_cap_root, universe_path=universe_path
+        (session,),
+        root=market_cap_root,
+        universe_path=universe_path,
+        allow_missing_snapshots=True,
     )
     session_counts = market_cap_rows.attrs.get("session_counts", {})
     market_cap_counts = session_counts.get(session.isoformat(), {})
@@ -469,9 +485,7 @@ def run_daily_screening_notification(
     blue_diamond_email_rows = enrich_signal_turnover(blue_diamond, turnover_rows)
     volume_keys = pd.concat(
         [
-            rows.loc[
-                rows["signal"].fillna(False).astype("bool"), ["date", "ticker"]
-            ]
+            rows.loc[rows["signal"].fillna(False).astype("bool"), ["date", "ticker"]]
             for rows in (monthly, trend, blue_diamond, daily_watch_3)
         ],
         ignore_index=True,
@@ -526,6 +540,7 @@ def run_daily_screening_notification(
         ),
         subject=rendered.subject,
         dry_run=dry_run,
+        rebuild_id=manifest.get("rebuild_id"),
     )
     LOGGER.info(
         "Monthly Reversal signals=%d; Trend Re-acceleration signals=%d; "
@@ -545,7 +560,19 @@ def run_daily_screening_notification(
         # this exact rendering; no second RPS calculation or strategy execution.
         write_json_atomically(
             prepared_email_path,
-            {"result": result.as_dict(), "email": asdict(rendered)},
+            {
+                "result": result.as_dict(),
+                "email": asdict(rendered),
+                "dataset_identity": {
+                    key: manifest.get(key)
+                    for key in (
+                        "rebuild_id",
+                        "universe_hash_version",
+                        "universe_sha256",
+                        "universe_ticker_count",
+                    )
+                },
+            },
         )
         LOGGER.info("Daily screening prepared; SMTP deferred until publication")
         return result

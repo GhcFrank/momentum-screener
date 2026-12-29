@@ -72,10 +72,10 @@ def test_snapshot_upsert_missing_and_history_are_explicit(cap_dataset):
     refresh({"AAA": 1000, "BBB": 2000})
     assert len(storage.read_market_cap(root=root)) == 2
     result = refresh({"AAA": 1100, "BBB": 0})
-    assert result["missing_ticker_count"] == 1
+    assert result["missing_ticker_count"] == 0
     assert storage.get_market_cap("aaa", date(2026, 9, 8), root=root) == 1100
-    assert storage.get_market_cap("BBB", date(2026, 9, 8), root=root) is None
-    assert "BBB" in (root / storage.MISSING_TICKERS_NAME).read_text()
+    assert storage.get_market_cap("BBB", date(2026, 9, 8), root=root) == 2000
+    assert "BBB" not in (root / storage.MISSING_TICKERS_NAME).read_text()
     manifest["latest_session"] = "2026-09-09"
     result = storage.refresh_market_cap_snapshot(
         root=root,
@@ -84,10 +84,10 @@ def test_snapshot_upsert_missing_and_history_are_explicit(cap_dataset):
         fetch_func=lambda _: {"AAA": False, "BBB": 2100},
     )
     assert result["stored_ticker_count"] == 1 and result["missing_ticker_count"] == 1
-    assert result["refresh_start"] == "2026-09-02"
-    assert result["refreshed_session_count"] == 2
+    assert result["refresh_start"] == "2026-09-09"
+    assert result["refreshed_session_count"] == 1
     assert storage.get_market_cap("AAA", date(2026, 9, 8), root=root) == 1100
-    assert storage.get_market_cap("BBB", date(2026, 9, 8), root=root) == 2100
+    assert storage.get_market_cap("BBB", date(2026, 9, 8), root=root) == 2000
     assert storage.get_market_cap("AAA", date(2026, 9, 9), root=root) is None
     assert storage.get_market_cap("BBB", date(2026, 9, 9), root=root) == 2100
     assert universe.read_bytes() == original_universe
@@ -113,6 +113,73 @@ def test_snapshot_upsert_missing_and_history_are_explicit(cap_dataset):
     }
     with pytest.raises(storage.MarketCapStorageError, match="stale or unsettled"):
         refresh({"AAA": 999})
+
+
+def test_market_cap_history_uses_each_snapshot_coverage_and_never_backfills(
+    cap_dataset,
+):
+    root, universe, price_manifest = cap_dataset
+    storage.refresh_market_cap_snapshot(
+        root=root,
+        universe_path=universe,
+        now=datetime(2026, 9, 8, 22, tzinfo=UTC),
+        fetch_func=lambda _: {"AAA": 1000},
+    )
+    original = storage.read_market_cap(root=root).copy()
+    original_snapshot = storage.load_market_cap_manifest(root)["snapshots"][
+        "2026-09-08"
+    ]
+    # A later rebuild retires AAA/BBB and adds CCC. No historical MarketCap can
+    # be manufactured for CCC, and the retired AAA observation remains valid.
+    universe.write_text("ticker\nCCC\n")
+    price_manifest.update(
+        latest_session="2026-09-09",
+        universe_ticker_count=1,
+        universe_sha256=universe_sha256(load_universe(universe)),
+    )
+    requested = []
+
+    def caps(tickers):
+        requested.extend(tickers)
+        return {"CCC": 3000}
+
+    storage.refresh_market_cap_snapshot(
+        root=root,
+        universe_path=universe,
+        now=datetime(2026, 9, 9, 22, tzinfo=UTC),
+        fetch_func=caps,
+    )
+    assert requested == ["CCC"]
+    manifest = storage.validate_market_cap_dataset(root, universe_path=universe)
+    assert manifest["snapshots"]["2026-09-08"] == original_snapshot
+    assert manifest["snapshots"]["2026-09-08"]["requested_ticker_count"] == 2
+    assert manifest["snapshots"]["2026-09-09"]["requested_ticker_count"] == 1
+    assert storage.get_market_cap("BBB", date(2026, 9, 8), root=root) is None
+    assert storage.get_market_cap("CCC", date(2026, 9, 8), root=root) is None
+    assert storage.get_market_cap("AAA", date(2026, 9, 8), root=root) == 1000
+    historical = storage.read_market_cap(root=root, end_date=date(2026, 9, 8))
+    assert historical.equals(original)
+
+    github = MemoryGitHub()
+    common = {
+        "repository": "owner/repo",
+        "root": root,
+        "universe_path": universe,
+        "client": github,
+    }
+    sync_market_cap_release("publish", allow_bootstrap=True, **common)
+    universe.unlink()
+    # Independent cap history remains pullable even before Git's new Universe
+    # has arrived, and requires no Prices/RPS generation identifier.
+    restored = root.parent / "retired-history"
+    sync_market_cap_release("pull", **{**common, "root": restored})
+    assert storage.read_market_cap(root=restored).equals(
+        storage.read_market_cap(root=root)
+    )
+    partition = restored / "daily/year=2026/market_cap.parquet"
+    partition.write_bytes(partition.read_bytes() + b"corrupt")
+    with pytest.raises(storage.MarketCapStorageError, match="size/hash"):
+        storage.validate_market_cap_dataset(restored, universe_path=universe)
 
 
 class MemoryGitHub:

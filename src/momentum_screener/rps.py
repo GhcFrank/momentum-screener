@@ -13,11 +13,21 @@ import exchange_calendars as xcals  # type: ignore[import-untyped]
 import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
 
+from momentum_screener.dataset_identity import (
+    DatasetIdentityError,
+    require_runtime_identity,
+    validate_universe_identity,
+)
 from momentum_screener.prices import (
     DEFAULT_OUTPUT_ROOT,
     DEFAULT_UNIVERSE,
     load_universe,
     read_affected_partitions,
+)
+from momentum_screener.storage_manifest import (
+    load_manifest,
+    resolve_local_asset_path,
+    validate_asset_size_and_hash,
 )
 from momentum_screener.universe import normalize_ticker
 
@@ -222,6 +232,39 @@ def _calculate_snapshot_from_prices(
     return snapshot
 
 
+def _read_rps_prices(
+    prices_root: Path,
+    years: Sequence[int],
+    *,
+    universe: tuple[str, ...],
+    universe_path: Path,
+) -> pd.DataFrame:
+    """Use only validated source assets; years before real history stay missing."""
+    manifest_path = prices_root / "manifest.json"
+    selected_years = tuple(years)
+    if manifest_path.is_file():
+        manifest = load_manifest(manifest_path)
+        try:
+            validate_universe_identity(manifest, universe)
+            require_runtime_identity(manifest, universe_path)
+        except DatasetIdentityError as exc:
+            raise RpsError(
+                f"Prices Universe/generation mismatch; run rebuild: {exc}"
+            ) from exc
+        actual_start_year = date.fromisoformat(manifest["actual_min_date"]).year
+        selected_years = tuple(year for year in years if year >= actual_start_year)
+        for year in selected_years:
+            asset = manifest["assets"].get(str(year))
+            if asset is None:
+                raise RpsError(f"Required committed Prices partition is absent: {year}")
+            validate_asset_size_and_hash(
+                resolve_local_asset_path(prices_root, asset["local_path"]), asset
+            )
+    if not selected_years:
+        return pd.DataFrame(columns=["date", "ticker", RPS_PRICE_FIELD])
+    return read_affected_partitions(prices_root, selected_years, tickers=universe)
+
+
 def calculate_rps_snapshot(
     as_of_date: date | str,
     *,
@@ -241,7 +284,9 @@ def calculate_rps_snapshot(
             }
         )
     )
-    prices = read_affected_partitions(prices_root, years, tickers=universe)
+    prices = _read_rps_prices(
+        prices_root, years, universe=universe, universe_path=universe_path
+    )
     return _calculate_snapshot_from_prices(
         session_dates=session_dates,
         prices=prices,
@@ -297,10 +342,11 @@ def calculate_rps_snapshots(
                 }
             )
         )
-        prices = read_affected_partitions(
+        prices = _read_rps_prices(
             prices_root,
             years,
-            tickers=complete_universe,
+            universe=complete_universe,
+            universe_path=universe_path,
         )
     else:
         required = {"date", "ticker", RPS_PRICE_FIELD}

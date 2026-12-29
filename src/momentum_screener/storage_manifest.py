@@ -17,6 +17,10 @@ import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
 from momentum_screener.dataset_config import DATASET_SCHEMA_VERSION
+from momentum_screener.dataset_identity import (
+    DatasetIdentityError,
+    validate_identity_metadata,
+)
 
 SCHEMA_VERSION = DATASET_SCHEMA_VERSION
 MANIFEST_ASSET_NAME = "prices-manifest.json"
@@ -193,6 +197,10 @@ def validate_manifest(
     if not isinstance(payload, Mapping):
         raise ManifestError("Manifest must be a JSON object")
     manifest = dict(payload)
+    try:
+        validate_identity_metadata(manifest)
+    except DatasetIdentityError as exc:
+        raise ManifestError(str(exc)) from exc
     if manifest.get("schema_version") != SCHEMA_VERSION:
         raise ManifestError(
             f"Unsupported manifest schema_version: {manifest.get('schema_version')!r}"

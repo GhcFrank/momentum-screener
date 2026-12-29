@@ -11,7 +11,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from momentum_screener.prices import DEFAULT_UNIVERSE, load_universe, universe_sha256
+from momentum_screener.dataset_identity import (
+    DatasetIdentityError,
+    require_runtime_identity,
+)
+from momentum_screener.prices import DEFAULT_UNIVERSE
 from momentum_screener.release_storage import (
     GitHubClient,
     ReleaseStorageError,
@@ -80,11 +84,10 @@ def _require_identity(
     *,
     universe_path: Path,
 ) -> None:
-    universe = load_universe(universe_path)
-    if manifest.get("universe_sha256") != universe_sha256(universe):
-        raise RpsReleaseStorageError("Remote RPS Universe hash does not match")
-    if manifest.get("universe_ticker_count") != len(universe):
-        raise RpsReleaseStorageError("Remote RPS Universe ticker count does not match")
+    try:
+        require_runtime_identity(manifest, universe_path)
+    except DatasetIdentityError as exc:
+        raise RpsReleaseStorageError(f"Remote RPS identity mismatch: {exc}") from exc
 
 
 def _download_remote_manifest(
@@ -94,6 +97,7 @@ def _download_remote_manifest(
     *,
     universe_path: Path,
     allow_legacy: bool = False,
+    require_current_identity: bool = True,
 ) -> dict[str, Any]:
     metadata = assets.get(RPS_RELEASE_MANIFEST_ASSET_NAME)
     if metadata is None:
@@ -106,7 +110,8 @@ def _download_remote_manifest(
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RpsReleaseStorageError("Remote RPS manifest is unreadable") from exc
     manifest = validate_rps_manifest(payload, allow_legacy=allow_legacy)
-    _require_identity(manifest, universe_path=universe_path)
+    if require_current_identity:
+        _require_identity(manifest, universe_path=universe_path)
     return manifest
 
 
@@ -142,6 +147,15 @@ def check_rps_release(
         "repository": resolved_repository,
         "release_tag": release_tag,
         "schema_version": manifest["schema_version"],
+        **{
+            key: manifest.get(key)
+            for key in (
+                "rebuild_id",
+                "universe_sha256",
+                "universe_ticker_count",
+                "universe_hash_version",
+            )
+        },
         "latest_session": manifest["latest_session"],
         "total_row_count": manifest["total_row_count"],
         "remote_asset_count": len(assets),
@@ -240,10 +254,26 @@ def publish_rps_release(
     dry_run: bool = False,
     client: GitHubClient | None = None,
     environ: Mapping[str, str] | None = None,
+    allow_full_replacement: bool = False,
+    confirm_full_replacement: bool = False,
 ) -> dict[str, Any]:
     """Publish partitions then the manifest, requiring a token on the client."""
 
     local = validate_rps_dataset(root, universe_path=universe_path)
+    _require_identity(local, universe_path=universe_path)
+    if allow_full_replacement:
+        if not local.get("rebuild_id"):
+            raise RpsReleaseStorageError(
+                "Full replacement requires a validated rebuild generation"
+            )
+        if not confirm_full_replacement and not dry_run:
+            raise RpsReleaseStorageError(
+                "Full replacement requires explicit confirmation"
+            )
+    elif confirm_full_replacement:
+        raise RpsReleaseStorageError(
+            "Full replacement confirmation requires allow_full_replacement"
+        )
     resolved_repository = resolve_repository(repository, environ=environ)
     github = _github_client(client, environ=environ)
     if not github.token or not github.token.strip():
@@ -261,16 +291,21 @@ def publish_rps_release(
                 assets,
                 Path(temp) / RPS_MANIFEST_NAME,
                 universe_path=universe_path,
-                allow_legacy=allow_migration,
+                allow_legacy=allow_migration or allow_full_replacement,
+                require_current_identity=not allow_full_replacement,
             )
-    elif not bootstrap:
+    elif not bootstrap and not allow_full_replacement:
         raise RpsReleaseStorageError(
             "RPS Release has no manifest; run the explicit bootstrap command first"
         )
-    elif not confirm_bootstrap and not dry_run:
+    elif not allow_full_replacement and not confirm_bootstrap and not dry_run:
         raise RpsReleaseStorageError("RPS bootstrap requires --confirm-bootstrap")
 
-    if remote is not None and remote["schema_version"] != local["schema_version"]:
+    if (
+        remote is not None
+        and remote["schema_version"] != local["schema_version"]
+        and not allow_full_replacement
+    ):
         provenance = local.get("migration", {})
         if (
             provenance.get("source_manifest_sha256") != rps_manifest_fingerprint(remote)
@@ -341,6 +376,15 @@ def publish_rps_release(
         "release_tag": release_tag,
         "latest_session": local["latest_session"],
         "uploaded_assets": uploaded,
+        **{
+            key: verified.get(key)
+            for key in (
+                "rebuild_id",
+                "universe_sha256",
+                "universe_ticker_count",
+                "universe_hash_version",
+            )
+        },
         "manifest_uploaded_last": True,
         "bootstrap": bootstrap,
         "success": True,

@@ -21,6 +21,8 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 from momentum_screener import prices
+from momentum_screener.dataset_identity import require_same_generation
+from momentum_screener.generation_context import require_no_incomplete_activation
 from momentum_screener.release_storage import (
     DEFAULT_RELEASE_TAG,
     GitHubClient,
@@ -186,6 +188,8 @@ def preflight(attempt: dict[str, Any], markers: SessionMarkers) -> dict[str, Any
 
 def run_price_attempt(target_session: date, **kwargs: Any) -> dict[str, Any]:
     """Translate price results for explicit workflow gating; never send email."""
+    root = kwargs.get("prices_root", prices.DEFAULT_OUTPUT_ROOT)
+    require_no_incomplete_activation(root.parent.parent)
     kwargs["minimum_coverage"] = prices.DEFAULT_MINIMUM_TARGET_COVERAGE
     kwargs["allow_partial_session"] = False
     try:
@@ -315,6 +319,17 @@ def send_screening(
         check = evidence[key]
         if check.get(flag) is not True or check.get(session_key) != session:
             raise ValueError(f"{key} publication is not verified for {session}")
+    generation = result.get("rebuild_id")
+    if any(evidence[key].get("rebuild_id") != generation for key in ("prices", "rps")):
+        raise ValueError(
+            "Prepared screening and published Prices/RPS generations differ"
+        )
+    if generation is not None:
+        identity = prepared.get("dataset_identity")
+        if not isinstance(identity, dict) or identity.get("rebuild_id") != generation:
+            raise ValueError("Prepared screening has no verified rebuild identity")
+        for key in ("prices", "rps"):
+            require_same_generation(identity, evidence[key])
     rendered = RenderedRpsEmail(**prepared["email"])
     config = SmtpEmailConfig.from_environment(environ)
     marker = markers.claim(

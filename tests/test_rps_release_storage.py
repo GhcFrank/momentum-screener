@@ -13,6 +13,7 @@ import pandas as pd  # type: ignore[import-untyped]
 import pytest
 
 import momentum_screener.rps_release_storage as release_module
+from momentum_screener.dataset_identity import universe_identity_fields
 from momentum_screener.release_storage import GitHubClient, ReleaseStorageError
 from momentum_screener.rps_release_storage import (
     RPS_RELEASE_MANIFEST_ASSET_NAME,
@@ -22,6 +23,75 @@ from momentum_screener.rps_release_storage import (
     pull_rps_release,
 )
 from momentum_screener.rps_storage import load_rps_manifest, persist_rps_snapshot
+
+
+def test_full_replacement_is_explicit_and_daily_rejects_old_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, universe = _build_local_dataset(tmp_path)
+    local = load_rps_manifest(root)
+    old = dict(local)
+    identity = universe_identity_fields(("AAA", "BBB"), rebuild_id="quarter-2")
+    local.update(identity)
+    (root / "manifest.json").write_text(json.dumps(local), encoding="utf-8")
+    (tmp_path / "dataset_identity.json").write_text(
+        json.dumps(identity), encoding="utf-8"
+    )
+    content = {RPS_RELEASE_MANIFEST_ASSET_NAME: json.dumps(old).encode()}
+    for asset in local["assets"].values():
+        content[asset["asset_name"]] = (root / asset["local_path"]).read_bytes()
+    content["research.csv"] = b"retained"
+    release = {"assets": [{"name": name} for name in content]}
+    uploaded: list[str] = []
+    monkeypatch.setattr(
+        release_module, "get_release_metadata", lambda *_a, **_kw: release
+    )
+
+    def download(_client, asset, destination):
+        destination.write_bytes(content[asset["name"]])
+
+    def upload(_client, **kwargs):
+        uploaded.append(kwargs["asset_name"])
+        content[kwargs["asset_name"]] = kwargs["path"].read_bytes()
+        if not any(
+            asset["name"] == kwargs["asset_name"] for asset in release["assets"]
+        ):
+            release["assets"].append({"name": kwargs["asset_name"]})
+
+    monkeypatch.setattr(release_module, "download_release_asset", download)
+    monkeypatch.setattr(release_module, "upload_release_asset", upload)
+    common = {
+        "repository": "owner/repo",
+        "root": root,
+        "universe_path": universe,
+        "client": GitHubClient(token="test-token"),
+    }
+    with pytest.raises(RpsReleaseStorageError, match="identity"):
+        publish_rps_release(**common)
+    with pytest.raises(RpsReleaseStorageError, match="confirmation"):
+        publish_rps_release(allow_full_replacement=True, **common)
+    assert uploaded == []
+    result = publish_rps_release(
+        allow_full_replacement=True,
+        confirm_full_replacement=True,
+        **common,
+    )
+    assert result["success"] is True
+    assert uploaded[-1] == RPS_RELEASE_MANIFEST_ASSET_NAME
+    assert content["research.csv"] == b"retained"
+    # Retrying after a failed manifest replacement also requires the same
+    # explicit full-rebuild path; ordinary publication still refuses it.
+    release["assets"] = [
+        asset
+        for asset in release["assets"]
+        if asset["name"] != RPS_RELEASE_MANIFEST_ASSET_NAME
+    ]
+    with pytest.raises(RpsReleaseStorageError, match="no manifest"):
+        publish_rps_release(**common)
+    publish_rps_release(
+        allow_full_replacement=True, confirm_full_replacement=True, **common
+    )
 
 
 def _write_universe(path: Path, tickers: tuple[str, ...]) -> None:

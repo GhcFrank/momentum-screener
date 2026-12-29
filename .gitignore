@@ -26,3 +26,7 @@ data/processed/
 
 # Rebuildable historical signal results and coverage
 data/signals/
+
+# Manual full-rebuild workspaces and retained rollback archives
+data/rebuild/
+data/archive/

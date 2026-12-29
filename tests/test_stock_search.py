@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from momentum_screener.dataset_identity import ordered_universe_sha256
 from momentum_screener.local_price_data import LocalFile
 from momentum_screener.market_cap_storage import MARKET_CAP_SCHEMA
 from momentum_screener.rps_storage import persist_rps_snapshot
@@ -43,6 +44,7 @@ SESSION = date(2026, 6, 17)
 
 
 def _write_prices(root, rows):
+    tickers = tuple(sorted({row["ticker"] for row in rows}))
     assets, counts = {}, {}
     for year in sorted({row["date"].year for row in rows}):
         path = root / "daily" / f"year={year}" / "prices.parquet"
@@ -69,8 +71,8 @@ def _write_prices(root, rows):
                 "schema_version": SCHEMA_VERSION,
                 "completed": True,
                 "source": "yahoo_finance_via_yfinance",
-                "universe_sha256": "a" * 64,
-                "universe_ticker_count": 1,
+                "universe_sha256": ordered_universe_sha256(tickers),
+                "universe_ticker_count": len(tickers),
                 "requested_start": first.isoformat(),
                 "actual_min_date": first.isoformat(),
                 "actual_max_date": last.isoformat(),

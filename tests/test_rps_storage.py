@@ -11,6 +11,7 @@ import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 
 import momentum_screener.rps_storage as rps_storage_module
+from momentum_screener.dataset_identity import universe_identity_fields
 from momentum_screener.rps import (
     INVALID_RPS,
     RPS_CALENDAR_NAME,
@@ -269,6 +270,7 @@ def test_backfill_persists_values_matching_on_demand_snapshot(
         lambda _path: {
             "actual_min_date": sessions[0].isoformat(),
             "latest_session": sessions[-1].isoformat(),
+            **universe_identity_fields(tickers),
         },
     )
 
@@ -358,6 +360,7 @@ def test_v1_migration_preserves_old_values_and_is_repeatable(tmp_path, monkeypat
         "load_price_manifest",
         lambda _: {
             "universe_sha256": universe_sha256(tickers),
+            "universe_ticker_count": len(tickers),
             "latest_session": str(sessions[-1]),
             "requested_start": str(sessions[0]),
             "actual_min_date": str(sessions[0]),

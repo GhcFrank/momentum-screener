@@ -15,6 +15,7 @@ import pytest
 
 import momentum_screener.release_storage as release_module
 import momentum_screener.storage_manifest as manifest_module
+from momentum_screener.dataset_identity import universe_identity_fields
 from momentum_screener.prices import DataValidationError, universe_sha256
 from momentum_screener.release_storage import (
     DatasetIdentity,
@@ -55,6 +56,54 @@ TEST_IDENTITY = DatasetIdentity(
     requested_start="2016-01-01",
     universe_ticker_count=1,
 )
+
+
+def test_full_rebuild_replacement_allows_old_generation_and_preserves_unrelated_assets(
+    tmp_path: Path,
+) -> None:
+    universe, prices_root, _ = make_local_2016_dataset(tmp_path / "new")
+    identity = universe_identity_fields(("AAA",), rebuild_id="quarter-2")
+    write_json_atomically(universe.parent / "dataset_identity.json", identity)
+    manifest_path = prices_root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.update(identity)
+    write_json_atomically(manifest_path, manifest)
+    old_identity = DatasetIdentity(
+        schema_version="daily_prices_v2",
+        universe_sha256="b" * 64,
+        requested_start="2016-01-01",
+        universe_ticker_count=1,
+    )
+    release, content, old_manifest = make_remote_dataset(
+        tmp_path / "old", identity=old_identity
+    )
+    release["assets"].append(
+        {
+            "id": 999,
+            "name": "research.csv",
+            "size": 8,
+            "url": "https://api.example/assets/999",
+        }
+    )
+    content["research.csv"] = b"retained"
+    current_identity, _, _ = load_local_dataset_identity(
+        prices_root=prices_root, universe_path=universe
+    )
+    with pytest.raises(ReleaseStorageError, match="identity"):
+        require_remote_dataset_identity(old_manifest, current_identity)
+    client = FakeClient(release, content)
+    result = bootstrap_dataset(
+        repository="owner/repo",
+        prices_root=prices_root,
+        universe_path=universe,
+        allow_full_replacement=True,
+        confirm_replace_dataset=True,
+        client=cast(Any, client),
+    )
+    assert result["success"] is True
+    assert client.uploaded[-1] == "prices-manifest.json"
+    assert client.content["research.csv"] == b"retained"
+    assert any(asset["name"] == "research.csv" for asset in client.release["assets"])
 
 
 def write_price_asset(path: Path, year: int = 2026, day: int = 2) -> None:

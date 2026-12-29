@@ -1,5 +1,9 @@
 # GitHub Actions 行情数据迁移与 Bootstrap
 
+季度股票池更新和完整 Prices/RPS 重建请使用 [Universe Full Rebuild](full-rebuild.md)。
+下文保留旧 schema bootstrap 的操作背景；不要用旧 rotate/backfill 流程替代新重建事务。
+新格式额外校验 `universe_hash_version` 和共享 `rebuild_id`；legacy 无 ID 数据仍按旧身份读取。
+
 每日工作流把固定 GitHub Release `marketData` 作为行情数据的远端权威存储。源码
 checkout 只提供代码、当前 Universe 和数据集身份；工作流不会把 Parquet 提交回源码
 分支，也不会把 Actions cache 或 workflow artifact 当作长期行情存储。
@@ -413,11 +417,10 @@ uv run python -m momentum_screener.rps_release_storage pull --repository GhcFran
 `market_cap_v1` 是独立的 point-in-time daily market-cap snapshot，位于
 `data/processed/market_cap/daily/year=YYYY/market_cap.parquet`，列为 `date,ticker,market_cap`。
 日期来自有效价格 manifest 的最新已结算 session；`observed_at` 记录实际抓取时间，
-不声称是精确收盘市值。每次 daily refresh 从 `target_session - 7 calendar days`
-开始重试已有 snapshot 中仍缺失的 provider observation；先前 sessions 已保存的有效值不被缺失响应删除，
-7 日窗口之外的历史保持不可变。
-仅保留现有 Universe tickers；missing 不填零、不前向填充，计数逐日保留在 manifest，
-刷新窗口的 missing 清单写入 `missing_tickers.csv`。MarketCap coverage 不作为 production
+不声称是精确收盘市值。每次 daily refresh 仅观察当前 target session，禁止用今天的市值
+补写过去缺失日期；同日先前已保存的有效值不被缺失响应删除，历史保持原样。
+仅请求当前 active Universe tickers，保留退出股票的既有观察；missing 不填零、不前向填充，
+coverage 按各 snapshot 自己的 requested count 校验，当前 missing 清单写入 `missing_tickers.csv`。MarketCap coverage 不作为 production
 signal/email 的 readiness gate；缺失值在 turnover 中保留为 `NaN`，邮件显示 `N/A`。
 
 ```bash

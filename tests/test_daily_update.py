@@ -4,6 +4,7 @@ from datetime import date, datetime
 import pytest
 
 from momentum_screener import daily_update as daily
+from momentum_screener.dataset_identity import universe_identity_fields
 from momentum_screener.release_storage import ReleaseStorageError
 from momentum_screener.rps_notification import RenderedRpsEmail
 
@@ -203,6 +204,43 @@ def test_completion_skips_work_and_unconfirmed_send_never_resends(monkeypatch):
         )
     assert uncertain.events.count("send") == 1
     assert store.read(invocation["target_session"])["state"] == "sending"
+
+
+def test_prepared_rebuild_generation_must_match_both_publications(monkeypatch):
+    invocation = attempt()
+    prepared, evidence = prepared_and_evidence(invocation["target_session"])
+    identity = universe_identity_fields(("AAA", "BBB"), rebuild_id="new")
+    prepared["result"]["rebuild_id"] = "new"
+    prepared["dataset_identity"] = identity
+    evidence["prices"].update(identity)
+    evidence["rps"].update(identity)
+    send = []
+    monkeypatch.setattr(daily, "send_rps_email", lambda *args: send.append(True))
+    client = MemoryRelease()
+    evidence["rps"]["rebuild_id"] = "previous"
+    with pytest.raises(ValueError, match="generations"):
+        daily.send_screening(
+            invocation, markers(client), prepared, evidence, environ=smtp_environment()
+        )
+    assert not client.events and not send
+    evidence["rps"].update(identity)
+    del evidence["rps"]["rebuild_id"]
+    with pytest.raises(ValueError, match="generations"):
+        daily.send_screening(
+            invocation, markers(client), prepared, evidence, environ=smtp_environment()
+        )
+    assert not client.events and not send
+    evidence["rps"].update(identity)
+    result = daily.send_screening(
+        invocation, markers(client), prepared, evidence, environ=smtp_environment()
+    )
+    assert result["notification_sent"] is True
+    assert send == [True]
+    assert client.events == ["reserve", "complete"]
+    daily.send_screening(
+        invocation, markers(client), prepared, evidence, environ=smtp_environment()
+    )
+    assert send == [True]
 
 
 def test_only_final_failure_sends_once_with_bounded_coverage_diagnostics(monkeypatch):

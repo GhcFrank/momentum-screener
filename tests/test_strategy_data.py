@@ -68,7 +68,7 @@ def test_partial_horizon_fallback_preserves_supplied_values_and_full_market_rank
     def calculate(sessions: tuple[date, ...], **kwargs: object) -> pd.DataFrame:
         calls.append((sessions, kwargs))
         assert kwargs["universe"] == ("AAA", "BBB")
-        assert kwargs["result_tickers"] == ("AAA",)
+        assert kwargs["result_tickers"] is None
         return rps_rows(sessions, lookbacks=(120, 250))
 
     monkeypatch.setattr(data, "calculate_rps_snapshots", calculate)
@@ -147,7 +147,10 @@ def test_real_fallback_is_persistable_and_stored_snapshot_is_reused(
 
     monkeypatch.setattr(data, "calculate_rps_snapshots", unexpected)
     restored = data.load_or_calculate_rps(
-        (sessions[-1],), universe_path=universe_path, rps_root=root
+        (sessions[-1],),
+        universe_path=universe_path,
+        rps_root=root,
+        prices_root=tmp_path / "prices",
     )
     pd.testing.assert_frame_equal(
         result.loc[:, RPS_DATA_COLUMNS],
@@ -155,7 +158,11 @@ def test_real_fallback_is_persistable_and_stored_snapshot_is_reused(
         check_dtype=False,
     )
     subset = data.load_or_calculate_rps(
-        (sessions[-1],), lookbacks=(20, 50), universe_path=universe_path, rps_root=root
+        (sessions[-1],),
+        lookbacks=(20, 50),
+        universe_path=universe_path,
+        rps_root=root,
+        prices_root=tmp_path / "prices",
     )
     pd.testing.assert_frame_equal(
         subset[["rps20", "rps50"]], restored[["rps20", "rps50"]]

@@ -6,6 +6,7 @@ this module never downloads, adjusts or persists prices.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -15,6 +16,7 @@ from stat import S_ISREG
 import pandas as pd
 import pyarrow.parquet as pq
 
+from momentum_screener.generation_context import require_no_incomplete_activation
 from momentum_screener.prices import DEFAULT_OUTPUT_ROOT
 from momentum_screener.storage_manifest import load_manifest, resolve_local_asset_path
 
@@ -27,6 +29,7 @@ class LocalFile:
     mtime_ns: int
     ctime_ns: int
     size: int
+    rebuild_id: str | None = None
 
     @classmethod
     def inspect(cls, path: str | Path) -> LocalFile:
@@ -34,7 +37,22 @@ class LocalFile:
         info = resolved.stat()
         if not S_ISREG(info.st_mode):
             raise ValueError(f"Not a regular local file: {resolved}")
-        return cls(str(resolved), info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+        generation = None
+        if resolved.name == "manifest.json":
+            try:
+                payload = json.loads(resolved.read_text(encoding="utf-8"))
+                generation = payload.get("rebuild_id")
+            except (OSError, ValueError, AttributeError):
+                # The dataset loader reports malformed manifests; inspection
+                # remains useful as a cache identity even for unavailable data.
+                pass
+        return cls(
+            str(resolved),
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            info.st_size,
+            generation,
+        )
 
 
 def price_files_in_range(
@@ -49,6 +67,7 @@ def price_files_in_range(
     the manifest invalidates caches when a new yearly partition is published.
     """
     path = prices_root / "manifest.json"
+    require_no_incomplete_activation(prices_root.parent.parent)
     if not path.is_file():
         raise FileNotFoundError(f"Local marketData manifest not found: {path}")
     source = LocalFile.inspect(path)

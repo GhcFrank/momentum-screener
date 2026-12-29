@@ -221,6 +221,9 @@ def test_orchestration_shares_rps_once_persists_once_and_sends_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setattr(
+        notification, "validate_prices_rps_pair", lambda **kwargs: ({}, None)
+    )
     session = date(2026, 9, 3)
     events: list[str] = []
     shared = pd.DataFrame(
@@ -504,6 +507,9 @@ def test_orchestration_shares_rps_once_persists_once_and_sends_once(
 def test_persistence_failure_prevents_all_screens_and_email(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        notification, "validate_prices_rps_pair", lambda **kwargs: ({}, None)
+    )
     rows = screen_rows("AAA").assign(date=date(2026, 9, 3))
     monkeypatch.setattr(
         notification, "load_or_calculate_rps", lambda *args, **kwargs: rows

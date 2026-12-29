@@ -5,15 +5,18 @@ from pathlib import Path
 
 import pandas as pd
 
+from momentum_screener.generation_context import generation_signal_root
 from momentum_screener.signal_store import (
     DATA_MODE,
     export_signal_csv,
     replace_signal_range,
 )
 from momentum_screener.signal_streak import (
+    SignalIdentity,
     SignalStreakContextUnavailable,
     read_signal_streaks,
     refresh_signal_streak_range,
+    resolve_current_signal_streaks,
 )
 from momentum_screener.strategy_data import sessions_in_range
 
@@ -85,6 +88,51 @@ def test_xnys_streak_weekend_and_explicit_false_reset(tmp_path: Path) -> None:
         {"session": date(2026, 5, 4), "signal_streak": 2},
         {"session": date(2026, 5, 6), "signal_streak": 1},
     ]
+
+
+def test_daily_streak_never_uses_previous_rebuild_signal_context(
+    tmp_path: Path,
+) -> None:
+    _commit(
+        tmp_path,
+        [
+            (date(2026, 4, 30), "1", "a" * 64, ()),
+            (date(2026, 5, 1), "1", "a" * 64, ("AAA",)),
+        ],
+    )
+    session = date(2026, 5, 4)
+    current = {
+        STRATEGY: pd.DataFrame({"date": [session], "ticker": ["AAA"], "signal": [True]})
+    }
+    identities = {STRATEGY: SignalIdentity(STRATEGY, "1", "a" * 64)}
+    previous = resolve_current_signal_streaks(
+        session, current, identities, signal_root=tmp_path
+    )
+    assert previous[STRATEGY]["signal_streak"].iloc[0] == 2
+    saved = {path: path.read_bytes() for path in tmp_path.rglob("*.parquet")}
+
+    def new_price_context(start, end, strategy_ids):
+        # The same current strategy is false in the new generation's prior
+        # session. The old generation's true value must not supply its streak.
+        coverage = pd.DataFrame(
+            {
+                "session": sessions_in_range(start, end),
+                "strategy_id": STRATEGY,
+                "strategy_version": "1",
+                "config_hash": "a" * 64,
+            }
+        )
+        return {STRATEGY: pd.DataFrame()}, coverage
+
+    rebuilt = resolve_current_signal_streaks(
+        session,
+        current,
+        identities,
+        signal_root=generation_signal_root(tmp_path, {"rebuild_id": "fresh"}),
+        context_recompute=new_price_context,
+    )
+    assert rebuilt[STRATEGY]["signal_streak"].iloc[0] == 1
+    assert all(path.read_bytes() == content for path, content in saved.items())
 
 
 def test_mid_streak_range_refresh_and_csv_keep_true_count(tmp_path: Path) -> None:

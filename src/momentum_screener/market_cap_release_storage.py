@@ -7,7 +7,6 @@ import json
 import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -15,13 +14,13 @@ from urllib.parse import quote
 
 from momentum_screener.market_cap_storage import (
     DEFAULT_MARKET_CAP_ROOT,
-    DEFAULT_REFRESH_CALENDAR_DAYS,
     MARKET_CAP_MANIFEST_NAME,
     MarketCapStorageError,
+    _read_partition,
     validate_market_cap_dataset,
     validate_market_cap_manifest,
 )
-from momentum_screener.prices import DEFAULT_UNIVERSE, load_universe, universe_sha256
+from momentum_screener.prices import DEFAULT_UNIVERSE
 from momentum_screener.release_storage import (
     GitHubClient,
     ReleaseStorageError,
@@ -83,18 +82,87 @@ def _remote_manifest(
         path = Path(temp) / MARKET_CAP_MANIFEST_NAME
         download_release_asset(client, metadata, path)
         manifest = validate_market_cap_manifest(json.loads(path.read_text()))
-    universe = load_universe(universe_path)
-    if manifest["universe_sha256"] != universe_sha256(universe) or manifest[
-        "universe_ticker_count"
-    ] != len(universe):
-        raise MarketCapStorageError("Remote MarketCap Universe identity mismatch")
     for asset in manifest["assets"].values() if verify_assets else ():
         stored = assets.get(asset["asset_name"])
         if stored is None or stored.get("size") != asset["size_bytes"]:
             raise MarketCapStorageError(
                 f"Remote MarketCap asset missing or wrong size: {asset['asset_name']}"
             )
+        if stored.get("digest") is not None and stored["digest"] != (
+            f"sha256:{asset['sha256']}"
+        ):
+            raise MarketCapStorageError(
+                f"Remote MarketCap asset hash mismatch: {asset['asset_name']}"
+            )
     return manifest
+
+
+def _require_preserved_history(
+    client: GitHubClient,
+    release: Mapping[str, Any],
+    remote: Mapping[str, Any],
+    local: Mapping[str, Any],
+    root: Path,
+) -> None:
+    """Verify changed partitions preserve every committed prior observation."""
+    assets = _release_asset_index(release)
+    with tempfile.TemporaryDirectory(prefix="market-cap-history-") as temp:
+        for year, remote_asset in remote["assets"].items():
+            local_asset = local["assets"].get(year)
+            if local_asset is None:
+                raise MarketCapStorageError(
+                    "Local MarketCap would lose a historical year"
+                )
+            if local_asset["sha256"] == remote_asset["sha256"]:
+                continue
+            if remote_asset["asset_name"] not in assets:
+                raise MarketCapStorageError(
+                    "Cannot verify missing remote MarketCap history"
+                )
+            path = Path(temp) / remote_asset["asset_name"]
+            download_release_asset(client, assets[remote_asset["asset_name"]], path)
+            if (
+                path.stat().st_size != remote_asset["size_bytes"]
+                or calculate_sha256(path) != remote_asset["sha256"]
+            ):
+                raise MarketCapStorageError(
+                    "Remote MarketCap history size/hash mismatch"
+                )
+            prior = _read_partition(path, int(year))
+            expected_counts = {
+                day: snapshot["stored_ticker_count"]
+                for day, snapshot in remote["snapshots"].items()
+                if day.startswith(f"{year}-") and snapshot["stored_ticker_count"]
+            }
+            if (
+                len(prior) != remote["partition_row_counts"][year]
+                or {day.isoformat(): len(group) for day, group in prior.groupby("date")}
+                != expected_counts
+            ):
+                raise MarketCapStorageError(
+                    "Remote MarketCap history row count mismatch"
+                )
+            current = _read_partition(
+                resolve_local_asset_path(root, local_asset["local_path"]), int(year)
+            )
+            overlap = prior.merge(
+                current,
+                on=["date", "ticker"],
+                how="left",
+                suffixes=("_previous", "_current"),
+                validate="one_to_one",
+            )
+            if (
+                overlap["market_cap_current"].isna().any()
+                or (
+                    overlap["date"].astype(str).ne(local["latest_session"])
+                    & overlap["market_cap_previous"].ne(overlap["market_cap_current"])
+                ).any()
+            ):
+                raise MarketCapStorageError(
+                    "Local MarketCap would delete/change historical observations; "
+                    "pull full remote history first"
+                )
 
 
 def sync_market_cap_release(
@@ -161,6 +229,7 @@ def sync_market_cap_release(
             prefix=".market-cap-pull-", dir=root.parent
         ) as temp:
             staging = Path(temp)
+            assert release is not None
             assets = _release_asset_index(release)
             paths = []
             for asset in remote["assets"].values():
@@ -177,14 +246,16 @@ def sync_market_cap_release(
             write_json_atomically(staging / MARKET_CAP_MANIFEST_NAME, remote)
             validate_market_cap_dataset(staging, universe_path=universe_path)
             backup = root.parent / f".market-cap-pull-backup-{uuid.uuid4().hex}"
+
+            def validate_installed() -> None:
+                validate_market_cap_dataset(root, universe_path=universe_path)
+
             replace_files_transactionally(
                 root,
                 staging,
                 [*paths, MARKET_CAP_MANIFEST_NAME],
                 backup_root=backup,
-                validate_after=lambda: validate_market_cap_dataset(
-                    root, universe_path=universe_path
-                ),
+                validate_after=validate_installed,
             )
             remove_owned_tree(
                 backup, parent=root.parent, prefix=".market-cap-pull-backup-"
@@ -195,24 +266,39 @@ def sync_market_cap_release(
             "latest_session": remote["latest_session"],
         }
 
+    assert local is not None
     if remote is not None:
-        mutable_from = date.fromisoformat(local["latest_session"]) - timedelta(
-            days=DEFAULT_REFRESH_CALENDAR_DAYS
-        )
+        assert release is not None
         for session, info in remote["snapshots"].items():
-            if session not in local["snapshots"] or (
-                date.fromisoformat(session) < mutable_from
-                and local["snapshots"][session] != info
+            if (
+                session not in local["snapshots"]
+                or (
+                    session != local["latest_session"]
+                    and local["snapshots"][session] != info
+                )
+                or (
+                    session == local["latest_session"]
+                    and any(
+                        local["snapshots"][session][key] < info[key]
+                        for key in ("requested_ticker_count", "stored_ticker_count")
+                    )
+                )
             ):
                 raise MarketCapStorageError(
-                    "Local MarketCap would lose/change history outside the rolling "
-                    "refresh window; pull full remote history first"
+                    "Local MarketCap would lose/change historical observations; "
+                    "pull full remote history first"
                 )
+        _require_preserved_history(github, release, remote, local, root)
+    release_assets = _release_asset_index(release) if release is not None else {}
     changed = [
         year
         for year, asset in sorted(local["assets"].items())
         if remote is None
         or remote["assets"].get(year, {}).get("sha256") != asset["sha256"]
+        or release_assets.get(asset["asset_name"], {}).get("size")
+        != asset["size_bytes"]
+        or release_assets.get(asset["asset_name"], {}).get("digest")
+        not in (None, f"sha256:{asset['sha256']}")
     ]
     planned = [
         *(local["assets"][year]["asset_name"] for year in changed),

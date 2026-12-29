@@ -17,6 +17,7 @@ import pandas as pd  # type: ignore[import-untyped]
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
+from momentum_screener.generation_context import current_signal_root
 from momentum_screener.signal_store import (
     DEFAULT_SIGNAL_ROOT,
     get_signal_calendar,
@@ -87,6 +88,9 @@ ContextRecompute = Callable[
 
 def default_streak_root(signal_root: Path = DEFAULT_SIGNAL_ROOT) -> Path:
     """Keep deletable streak data inside, but distinct from, the signal store."""
+
+    if signal_root == DEFAULT_SIGNAL_ROOT:
+        signal_root = current_signal_root(signal_root)
 
     return Path(signal_root) / STREAK_DIRECTORY
 
@@ -190,6 +194,9 @@ def read_signal_streaks(
     streak_root: Path | None = None,
 ) -> pd.DataFrame:
     """Read one strategy's derived rows over an inclusive natural-date range."""
+
+    if signal_root == DEFAULT_SIGNAL_ROOT:
+        signal_root = current_signal_root(signal_root)
 
     start, end = _as_date(start_date), _as_date(end_date)
     if start > end:
@@ -591,6 +598,9 @@ def refresh_signal_streak_range(
 ) -> dict[str, Any]:
     """Rebuild only ``start_date:end_date`` using trusted or recomputed context."""
 
+    if signal_root == DEFAULT_SIGNAL_ROOT:
+        signal_root = current_signal_root(signal_root)
+
     start, end = _as_date(start_date), _as_date(end_date)
     if start > end:
         raise SignalStreakError("start_date cannot be after end_date")
@@ -644,6 +654,9 @@ def enrich_signals_with_streak(
 ) -> pd.DataFrame:
     """Left-join persisted streaks by full signal identity, preserving row order."""
 
+    if signal_root == DEFAULT_SIGNAL_ROOT:
+        signal_root = current_signal_root(signal_root)
+
     result = rows.drop(columns="signal_streak", errors="ignore").copy()
     original_attrs = rows.attrs.copy()
     if result.empty:
@@ -696,6 +709,9 @@ def resolve_current_signal_streaks(
     context_recompute: ContextRecompute | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Attach current streaks without persisting daily email signal facts."""
+
+    if signal_root == DEFAULT_SIGNAL_ROOT:
+        signal_root = current_signal_root(signal_root)
 
     if set(rows_by_strategy) != set(identities):
         raise SignalStreakError(

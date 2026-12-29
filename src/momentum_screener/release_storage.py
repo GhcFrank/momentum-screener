@@ -34,6 +34,12 @@ from momentum_screener.dataset_config import (
     DEFAULT_RELEASE_TAG,
     EXPECTED_UNIVERSE_SIZE,
 )
+from momentum_screener.dataset_identity import (
+    LEGACY_HASH_VERSION,
+    DatasetIdentityError,
+    runtime_universe_identity,
+    validate_identity_metadata,
+)
 from momentum_screener.storage_manifest import (
     DOWNLOAD_FAILURES_ASSET_NAME,
     MANIFEST_ASSET_NAME,
@@ -80,14 +86,22 @@ class DatasetIdentity:
     universe_sha256: str
     requested_start: str
     universe_ticker_count: int
+    universe_hash_version: str = LEGACY_HASH_VERSION
+    rebuild_id: str | None = None
 
-    def as_dict(self) -> dict[str, str | int]:
-        return {
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
             "schema_version": self.schema_version,
             "universe_sha256": self.universe_sha256,
             "requested_start": self.requested_start,
             "universe_ticker_count": self.universe_ticker_count,
         }
+        if self.rebuild_id is not None:
+            result.update(
+                universe_hash_version=self.universe_hash_version,
+                rebuild_id=self.rebuild_id,
+            )
+        return result
 
 
 def dataset_identity_from_manifest(
@@ -99,6 +113,10 @@ def dataset_identity_from_manifest(
     universe_hash = manifest.get("universe_sha256")
     requested_start = manifest.get("requested_start")
     ticker_count = manifest.get("universe_ticker_count")
+    try:
+        validate_identity_metadata(manifest)
+    except DatasetIdentityError as exc:
+        raise ReleaseStorageError(f"{context} {exc}") from exc
     if not isinstance(schema_version, str):
         raise ReleaseStorageError(f"{context} schema_version is invalid")
     if not isinstance(universe_hash, str) or not re.fullmatch(
@@ -113,30 +131,42 @@ def dataset_identity_from_manifest(
         raise ReleaseStorageError(
             f"{context} requested_start is invalid: {requested_start!r}"
         ) from exc
-    if isinstance(ticker_count, bool) or not isinstance(ticker_count, int):
+    if (
+        isinstance(ticker_count, bool)
+        or not isinstance(ticker_count, int)
+        or ticker_count <= 0
+    ):
         raise ReleaseStorageError(f"{context} universe_ticker_count is invalid")
     return DatasetIdentity(
         schema_version=schema_version,
         universe_sha256=universe_hash,
         requested_start=requested_start,
         universe_ticker_count=ticker_count,
+        universe_hash_version=str(
+            manifest.get("universe_hash_version", LEGACY_HASH_VERSION)
+        ),
+        rebuild_id=(
+            str(manifest["rebuild_id"])
+            if manifest.get("rebuild_id") is not None
+            else None
+        ),
     )
 
 
 def dataset_identity_differences(
     expected: DatasetIdentity, actual: DatasetIdentity
-) -> dict[str, dict[str, str | int]]:
+) -> dict[str, dict[str, Any]]:
     """Return exact identity mismatches suitable for bounded reports."""
 
     expected_values = expected.as_dict()
     actual_values = actual.as_dict()
     return {
         field: {
-            "expected": expected_values[field],
-            "actual": actual_values[field],
+            "expected": expected_values.get(field),
+            "actual": actual_values.get(field),
         }
         for field in DATASET_IDENTITY_FIELDS
-        if expected_values[field] != actual_values[field]
+        if expected_values.get(field) != actual_values.get(field)
     }
 
 
@@ -169,7 +199,7 @@ def load_local_dataset_identity(
     *,
     prices_root: Path = DEFAULT_OUTPUT_ROOT,
     universe_path: Path = DEFAULT_UNIVERSE,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> tuple[DatasetIdentity, tuple[str, ...], dict[str, Any]]:
     """Load the runtime Universe and require its local manifest to match config."""
 
@@ -191,23 +221,31 @@ def load_local_dataset_identity(
 def runtime_dataset_identity(
     *,
     universe_path: Path = DEFAULT_UNIVERSE,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> tuple[DatasetIdentity, tuple[str, ...]]:
     """Build the expected identity from code configuration and current Universe."""
 
-    from momentum_screener.prices import load_universe, universe_sha256
+    from momentum_screener.prices import load_universe
 
     tickers = load_universe(universe_path)
-    if len(tickers) != expected_universe_size:
+    if expected_universe_size is not None and len(tickers) != expected_universe_size:
         raise ReleaseStorageError(
             f"Local Universe has {len(tickers)} tickers; expected "
             f"{expected_universe_size}"
         )
+    try:
+        identity_fields = runtime_universe_identity(universe_path)
+    except DatasetIdentityError as exc:
+        raise ReleaseStorageError(str(exc)) from exc
     expected = DatasetIdentity(
         schema_version=DATASET_SCHEMA_VERSION,
-        universe_sha256=universe_sha256(tickers),
+        universe_sha256=str(identity_fields["universe_sha256"]),
         requested_start=DEFAULT_BACKFILL_START.isoformat(),
         universe_ticker_count=len(tickers),
+        universe_hash_version=str(
+            identity_fields.get("universe_hash_version", LEGACY_HASH_VERSION)
+        ),
+        rebuild_id=identity_fields.get("rebuild_id"),
     )
     return expected, tickers
 
@@ -886,7 +924,7 @@ def pull_update_inputs(
     environ: Mapping[str, str] | None = None,
     expected_identity: DatasetIdentity | None = None,
     expected_tickers: Collection[str] | None = None,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> dict[str, Any]:
     """Pull only the partitions and coverage required by the next daily update."""
 
@@ -1034,7 +1072,7 @@ def validate_local_bootstrap_dataset(
     *,
     prices_root: Path = DEFAULT_OUTPUT_ROOT,
     universe_path: Path = DEFAULT_UNIVERSE,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> tuple[DatasetIdentity, dict[str, Any], dict[str, Any]]:
     """Fully validate local data and build the candidate authoritative manifest."""
 
@@ -1070,7 +1108,7 @@ def validate_local_dataset_acceptance(
     *,
     prices_root: Path = DEFAULT_OUTPUT_ROOT,
     universe_path: Path = DEFAULT_UNIVERSE,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> dict[str, Any]:
     """Fully validate the current authoritative local dataset."""
 
@@ -1175,7 +1213,7 @@ def check_release_dataset(
     client: GitHubClient | None = None,
     environ: Mapping[str, str] | None = None,
     expected_identity: DatasetIdentity | None = None,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> dict[str, Any]:
     """Read only the remote manifest and report whether daily workflow is safe."""
 
@@ -1233,6 +1271,15 @@ def check_release_dataset(
         "repository": resolved_repository,
         "release_tag": release_tag,
         "local_schema_version": expected_identity.schema_version,
+        **{
+            key: remote_manifest.get(key) if remote_manifest is not None else None
+            for key in (
+                "rebuild_id",
+                "universe_sha256",
+                "universe_ticker_count",
+                "universe_hash_version",
+            )
+        },
         "remote_schema_version": payload.get("schema_version") if payload else None,
         "local_universe_sha256": expected_identity.universe_sha256,
         "remote_universe_sha256": payload.get("universe_sha256") if payload else None,
@@ -1281,7 +1328,8 @@ def bootstrap_dataset(
     dry_run: bool = False,
     client: GitHubClient | None = None,
     environ: Mapping[str, str] | None = None,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
+    allow_full_replacement: bool = False,
 ) -> dict[str, Any]:
     """Plan or explicitly replace the Release baseline, committing manifest last."""
 
@@ -1290,6 +1338,10 @@ def bootstrap_dataset(
         universe_path=universe_path,
         expected_universe_size=expected_universe_size,
     )
+    if allow_full_replacement and expected.rebuild_id is None:
+        raise ReleaseStorageError(
+            "Full replacement requires a validated rebuild generation"
+        )
     bootstrap_assets = _ordered_bootstrap_assets(prices_root, candidate_manifest)
     plan_path = prices_root / MIGRATION_PLAN_NAME
     if not confirm_replace_dataset:
@@ -1700,7 +1752,7 @@ def validate_local_incremental_update_acceptance(
     *,
     prices_root: Path = DEFAULT_OUTPUT_ROOT,
     universe_path: Path = DEFAULT_UNIVERSE,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> dict[str, Any]:
     """Validate one publishable update without requiring unchanged partitions."""
 
@@ -2113,7 +2165,7 @@ def publish_update(
     client: GitHubClient | None = None,
     environ: Mapping[str, str] | None = None,
     expected_identity: DatasetIdentity | None = None,
-    expected_universe_size: int = EXPECTED_UNIVERSE_SIZE,
+    expected_universe_size: int | None = EXPECTED_UNIVERSE_SIZE,
 ) -> dict[str, Any]:
     """Publish validated update assets in order, committing with manifest last."""
 
@@ -2224,6 +2276,15 @@ def publish_update(
         "repository": resolved_repository,
         "release_tag": release_tag,
         "target_session": plan.get("target_session"),
+        **{
+            key: remote_manifest.get(key)
+            for key in (
+                "rebuild_id",
+                "universe_sha256",
+                "universe_ticker_count",
+                "universe_hash_version",
+            )
+        },
         "uploaded_assets": uploaded_names,
         "manifest_uploaded_last": True,
         "release_publish_success": True,

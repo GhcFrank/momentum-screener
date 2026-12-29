@@ -175,7 +175,7 @@ class UniverseRow:
 
     ticker: str
     company_name: str
-    market_cap: int
+    market_cap: int | None
     market_cap_rank: int
 
 
@@ -1059,7 +1059,7 @@ def fetch_market_caps(
             if not isinstance(record, Mapping):
                 continue
             ticker = normalize_ticker(record.get("symbol"))
-            if ticker not in requested:
+            if ticker is None or ticker not in requested:
                 continue
             market_cap = _extract_market_cap(record)
             if market_cap is not None and market_cap <= 2**63 - 1:
@@ -1124,11 +1124,13 @@ def build_universe(
 def validate_universe(
     rows: Sequence[UniverseRow],
     *,
-    target_size: int = DEFAULT_TARGET_SIZE,
+    target_size: int | None = None,
 ) -> None:
     """Validate every formal CSV invariant, including F/Y suffix defenses."""
 
-    if len(rows) != target_size:
+    if not rows:
+        raise UniverseBuildError("Universe must not be empty")
+    if target_size is not None and len(rows) != target_size:
         raise UniverseBuildError(
             f"Universe must contain exactly {target_size} rows; found {len(rows)}"
         )
@@ -1155,7 +1157,9 @@ def validate_universe(
         tickers.append(row.ticker)
     if len(set(tickers)) != len(tickers):
         raise UniverseBuildError("Universe contains duplicate tickers")
-    if list(rows) != sorted(rows, key=lambda item: (-item.market_cap, item.ticker)):
+    if list(rows) != sorted(
+        rows, key=lambda item: (-(item.market_cap or 0), item.ticker)
+    ):
         raise UniverseBuildError(
             "Universe is not sorted by descending market cap and ascending ticker"
         )
@@ -1166,11 +1170,13 @@ def validate_final_audit(
     audit: Sequence[FinalAuditRow],
     *,
     manual_exclusions: frozenset[str] = frozenset(),
-    target_size: int = DEFAULT_TARGET_SIZE,
+    target_size: int | None = None,
 ) -> None:
     """Validate source exchange and security-type evidence for every final row."""
 
-    if len(audit) != target_size or len(rows) != target_size:
+    if len(audit) != len(rows) or (
+        target_size is not None and len(rows) != target_size
+    ):
         raise UniverseBuildError("Final audit row count differs from Universe")
     for row, evidence in zip(rows, audit, strict=True):
         if (
@@ -1227,7 +1233,7 @@ def _read_universe_csv(path: Path) -> tuple[UniverseRow, ...]:
     try:
         with path.open(encoding="utf-8", newline="") as input_file:
             reader = csv.DictReader(input_file)
-            if tuple(reader.fieldnames or ()) != UNIVERSE_COLUMNS:
+            if not set(UNIVERSE_COLUMNS).issubset(reader.fieldnames or ()):
                 raise UniverseBuildError(
                     f"Unexpected Universe CSV columns in {path}: {reader.fieldnames}"
                 )
@@ -1235,7 +1241,7 @@ def _read_universe_csv(path: Path) -> tuple[UniverseRow, ...]:
                 UniverseRow(
                     ticker=row["ticker"],
                     company_name=row["company_name"],
-                    market_cap=int(row["market_cap"]),
+                    market_cap=int(row["market_cap"]) if row["market_cap"] else None,
                     market_cap_rank=int(row["market_cap_rank"]),
                 )
                 for row in reader
@@ -1413,16 +1419,88 @@ def _stage_build_outputs(
     _write_json(staging_root / "universe_build_report.json", report)
 
 
+def validate_rebuilt_universe(
+    output_path: Path, *, target_size: int | None = None
+) -> dict[str, object]:
+    """Validate merged membership and auditable current/stale/missing cap fields.
+
+    Membership is independent of row order; candidate ranking is separate from
+    the final active set. Unknown listing status on a retained member is allowed.
+    """
+    from momentum_screener.dataset_identity import runtime_universe_identity
+
+    identity = runtime_universe_identity(output_path)
+    with output_path.open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source))
+    if not rows or (target_size is not None and len(rows) != target_size):
+        raise UniverseBuildError("Merged Universe has an invalid ticker count")
+    if {int(row["market_cap_rank"]) for row in rows} != set(range(1, len(rows) + 1)):
+        raise UniverseBuildError("Merged active ranks must be unique and contiguous")
+    exclusions = load_manual_exclusions(output_path.parent / "exclude_tickers.txt")
+    for row in rows:
+        ticker = row["ticker"]
+        if (
+            ticker in exclusions
+            or is_foreign_otc_suffix(ticker)
+            or not row["company_name"].strip()
+        ):
+            raise UniverseBuildError(f"Invalid merged Universe row: {ticker}")
+        status = row.get("market_cap_status")
+        if status not in {"current", "stale", "missing"}:
+            raise UniverseBuildError(f"Missing cap observation status for {ticker}")
+        if (status == "missing") != (row["market_cap"] == ""):
+            raise UniverseBuildError(f"Inconsistent missing market cap for {ticker}")
+        if row["market_cap"] and int(row["market_cap"]) <= 0:
+            raise UniverseBuildError(f"Invalid market cap for {ticker}")
+    audit_path = output_path.parent / "review/final_universe_audit.csv"
+    with audit_path.open(encoding="utf-8", newline="") as source:
+        audit = list(csv.DictReader(source))
+    by_ticker = {row["ticker"]: row for row in audit}
+    if len(audit) != len(rows) or len(by_ticker) != len(rows):
+        raise UniverseBuildError(
+            "Merged audit must cover active membership exactly once"
+        )
+    for row in rows:
+        evidence = by_ticker.get(row["ticker"], {})
+        if any(evidence.get(key) != value for key, value in row.items()):
+            raise UniverseBuildError(f"Merged audit does not match {row['ticker']}")
+        if evidence.get("membership_reason") not in {"added", "retained"}:
+            raise UniverseBuildError("Merged audit is missing a membership reason")
+        if evidence.get("listing_evidence") == "current_directory":
+            if (
+                evidence.get("listing_exchange") not in ALLOWED_LISTING_EXCHANGES
+                or evidence.get("etf") != "N"
+                or evidence.get("test_issue") != "N"
+                or non_common_security_reason(evidence.get("security_name", ""))
+                or adr_exclusion_reason(evidence.get("security_name", ""))
+            ):
+                raise UniverseBuildError(
+                    f"Invalid security evidence for {row['ticker']}"
+                )
+        elif evidence.get("membership_reason") != "retained":
+            raise UniverseBuildError(
+                "New members require qualified current listing evidence"
+            )
+    return {
+        "rows": len(rows),
+        "unique_tickers": len(rows),
+        "audit_validated": True,
+        **identity,
+    }
+
+
 def validate_universe_file(
     output_path: Path = DEFAULT_OUTPUT,
     *,
-    target_size: int = DEFAULT_TARGET_SIZE,
+    target_size: int | None = None,
     audit_path: Path | None = None,
     exclusion_path: Path | None = None,
     require_audit: bool = False,
 ) -> dict[str, object]:
     """Validate an existing Universe without any network access."""
 
+    if (output_path.parent / "dataset_identity.json").is_file():
+        return validate_rebuilt_universe(output_path, target_size=target_size)
     rows = _read_universe_csv(output_path)
     validate_universe(rows, target_size=target_size)
     resolved_audit = (
@@ -1456,7 +1534,7 @@ def validate_universe_file(
         if (
             not isinstance(report, Mapping)
             or report.get("validation_passed") is not True
-            or report.get("final_count") != target_size
+            or report.get("final_count") != len(rows)
         ):
             raise UniverseBuildError("Build report does not confirm this Universe")
     result = {
@@ -1559,6 +1637,18 @@ def run_build(
     generated_at: datetime | None = None,
 ) -> dict[str, object]:
     """Download both sources, build, validate, archive, and atomically publish."""
+
+    if (
+        (output_path.parent / "dataset_identity.json").exists()
+        or (output_path.parent.parent / "processed/prices/manifest.json").exists()
+        or (
+            output_path.parent.resolve() == DEFAULT_OUTPUT.parent.resolve()
+            and DEFAULT_OUTPUT.is_file()
+        )
+    ):
+        raise UniverseBuildError(
+            "Use python -m momentum_screener.rebuild plan to change an authoritative Universe"
+        )
 
     if target_size > max_candidates:
         raise UniverseBuildError(
@@ -1694,9 +1784,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     validate_parser = subparsers.add_parser(
         "validate", help="validate the current Universe without network access"
     )
-    validate_parser.add_argument(
-        "--target-size", type=_positive_integer, default=DEFAULT_TARGET_SIZE
-    )
+    validate_parser.add_argument("--target-size", type=_positive_integer, default=None)
     validate_parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     validate_parser.add_argument("--require-audit", action="store_true")
     return parser

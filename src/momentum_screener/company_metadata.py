@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Lock
@@ -44,6 +45,9 @@ class CompanyMetadataRefreshResult:
     missing_sector_count: int
     missing_industry_count: int
     output_path: Path
+    failure_report_path: Path
+    report_path: Path
+    failed_tickers: tuple[str, ...]
 
 
 def _empty_company_metadata() -> pd.DataFrame:
@@ -211,8 +215,15 @@ def refresh_company_metadata(
     max_workers: int = DEFAULT_MAX_WORKERS,
     request_interval_seconds: float = DEFAULT_REQUEST_INTERVAL_SECONDS,
     refreshed_on: date | None = None,
+    failure_report_path: Path | None = None,
+    report_path: Path | None = None,
 ) -> CompanyMetadataRefreshResult:
-    """Refresh missing or all current-Universe metadata with bounded concurrency."""
+    """Refresh active classifications, retaining valid and retired metadata.
+
+    Provider failures are reported without replacing last-known-good values or
+    blocking a price rebuild. An entirely failed first refresh creates reports,
+    without creating a misleading empty metadata lookup.
+    """
 
     if not 1 <= max_workers <= MAX_WORKERS:
         raise CompanyMetadataError(f"max_workers must be between 1 and {MAX_WORKERS}")
@@ -292,14 +303,15 @@ def refresh_company_metadata(
         if refreshed_any:
             current.at[ticker, "updated_at"] = refreshed_date
     current = current.reset_index(drop=True).loc[:, METADATA_COLUMNS]
+    retired = existing.loc[~existing["ticker"].isin(tickers)]
+    combined = pd.concat([current, retired], ignore_index=True).sort_values(
+        "ticker", kind="mergesort", ignore_index=True
+    )
 
     # Avoid creating a plausible-looking but entirely empty dataset when Yahoo is
     # unavailable on the first refresh. Existing last-known-good files remain safe.
-    if targets and not responses and existing.empty:
-        raise CompanyMetadataError(
-            "No company metadata requests succeeded; output file was not created"
-        )
-    _write_company_metadata_atomically(current, output_path)
+    if not (targets and not responses and existing.empty):
+        _write_company_metadata_atomically(combined, output_path)
 
     sector_available = int(current["sector"].notna().sum())
     industry_available = int(current["industry"].notna().sum())
@@ -312,6 +324,21 @@ def refresh_company_metadata(
         missing_sector_count=len(tickers) - sector_available,
         missing_industry_count=len(tickers) - industry_available,
         output_path=output_path,
+        failure_report_path=failure_report_path
+        or output_path.with_name(f"{output_path.stem}_failures.csv"),
+        report_path=report_path
+        or output_path.with_name(f"{output_path.stem}_refresh_report.json"),
+        failed_tickers=tuple(sorted(failures)),
+    )
+    result.failure_report_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [(ticker, str(failures[ticker])) for ticker in result.failed_tickers],
+        columns=("ticker", "reason"),
+    ).to_csv(result.failure_report_path, index=False)
+    result.report_path.parent.mkdir(parents=True, exist_ok=True)
+    result.report_path.write_text(
+        json.dumps(asdict(result), default=str, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
     LOGGER.info("Company metadata refresh complete: %s", result)
     return result
@@ -327,6 +354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     refresh_parser.add_argument("--force", action="store_true")
     refresh_parser.add_argument("--universe", type=Path, default=DEFAULT_UNIVERSE)
     refresh_parser.add_argument("--output", type=Path, default=DEFAULT_METADATA_PATH)
+    refresh_parser.add_argument("--failure-report", type=Path)
+    refresh_parser.add_argument("--report", type=Path)
     refresh_parser.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS)
     refresh_parser.add_argument(
         "--request-interval",
@@ -345,6 +374,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_path=args.output,
             max_workers=args.max_workers,
             request_interval_seconds=args.request_interval,
+            failure_report_path=args.failure_report,
+            report_path=args.report,
         )
     except Exception:
         LOGGER.exception("Company metadata refresh failed")
@@ -356,6 +387,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"missing_sector={result.missing_sector_count}")
     print(f"missing_industry={result.missing_industry_count}")
     print(f"request_failures={result.request_failure_count}")
+    print(f"failure_report={result.failure_report_path}")
+    print(f"report={result.report_path}")
     return 0
 
 

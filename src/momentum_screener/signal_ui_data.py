@@ -23,6 +23,7 @@ from momentum_screener.company_metadata import (
     format_metadata_value,
     load_company_metadata,
 )
+from momentum_screener.generation_context import validate_manifest_generations
 from momentum_screener.local_price_data import (
     LocalFile,
     price_files_in_range,
@@ -383,6 +384,8 @@ def local_rps_files(
     """Fingerprint the manifest and session's asset without duplicating its layout."""
 
     files = [LocalFile.inspect(root / RPS_MANIFEST_NAME)]
+    if root == DEFAULT_RPS_ROOT:
+        files.append(LocalFile.inspect(DEFAULT_OUTPUT_ROOT / "manifest.json"))
     manifest = load_rps_manifest(root)
     asset = manifest["assets"].get(str(session.year))
     if asset is not None:
@@ -404,6 +407,8 @@ def load_rps_for_session(
 
     if any(LocalFile.inspect(source.path) != source for source in files):
         raise RpsStorageError("Local RPS changed while loading; retry the selection.")
+    if root == DEFAULT_RPS_ROOT:
+        validate_manifest_generations(DEFAULT_OUTPUT_ROOT, root)
     snapshot = read_rps_snapshot(session, root=root)
     if any(LocalFile.inspect(source.path) != source for source in files):
         raise RpsStorageError("Local RPS changed while loading; retry the selection.")

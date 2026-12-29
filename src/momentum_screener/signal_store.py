@@ -21,6 +21,7 @@ import pandas as pd  # type: ignore[import-untyped]
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
+from momentum_screener.generation_context import current_signal_root
 from momentum_screener.storage_manifest import (
     calculate_sha256,
     remove_owned_tree,
@@ -286,6 +287,9 @@ def get_signal_calendar(
 ) -> pd.DataFrame:
     """Return coverage, including complete/zero rows; uncomputed dates are absent."""
 
+    if root == DEFAULT_SIGNAL_ROOT:
+        root = current_signal_root(root)
+
     _guard(root)
     rows = _slice_dates(_coverage(root), _date(start_date), _date(end_date))
     if strategy_id is not None:
@@ -302,6 +306,9 @@ def read_strategy_signals(
     root: Path = DEFAULT_SIGNAL_ROOT,
 ) -> pd.DataFrame:
     """Read one strategy's full typed diagnostics over an inclusive interval."""
+
+    if root == DEFAULT_SIGNAL_ROOT:
+        root = current_signal_root(root)
 
     _guard(root)
     result = _read_strategy(
@@ -363,6 +370,9 @@ def get_signals_for_date(
 ) -> pd.DataFrame:
     """Return common fields and tickers for one date, across selected strategies."""
 
+    if root == DEFAULT_SIGNAL_ROOT:
+        root = current_signal_root(root)
+
     requested = _date(session)
     _guard(root)
     coverage = _coverage(root)
@@ -413,6 +423,9 @@ def replace_signal_range(
     Stage and verify results first, install coverage last, roll back on errors.
     A durable marker prevents treating an interrupted replacement as complete.
     """
+
+    if root == DEFAULT_SIGNAL_ROOT:
+        root = current_signal_root(root)
 
     incoming_coverage = _normalize(coverage, coverage=True).to_pandas()
     if incoming_coverage.empty:

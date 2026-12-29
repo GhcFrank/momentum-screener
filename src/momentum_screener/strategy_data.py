@@ -15,6 +15,13 @@ import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
 import pyarrow as pa
 
+from momentum_screener.dataset_identity import (
+    DatasetIdentityError,
+    require_runtime_identity,
+    require_same_generation,
+    validate_universe_identity,
+)
+from momentum_screener.generation_context import require_no_incomplete_activation
 from momentum_screener.local_price_data import (
     price_files_in_range,
     read_local_price_rows,
@@ -371,8 +378,9 @@ def load_strategy_market_cap(
     *,
     root: Path = DEFAULT_MARKET_CAP_ROOT,
     universe_path: Path = DEFAULT_UNIVERSE,
+    allow_missing_snapshots: bool = False,
 ) -> pd.DataFrame:
-    """Require snapshot metadata for each session; allow zero stored observations.
+    """Read exact observations, optionally exposing missing snapshots as NaN.
 
     No warmup snapshots are required. Only exact date/ticker observations are
     returned, with per-session coverage diagnostics for the current Universe.
@@ -383,6 +391,21 @@ def load_strategy_market_cap(
     requested = tuple(sorted(set(sessions)))
     if not requested:
         raise StrategyDataError("MarketCap query requires target sessions")
+    universe = load_universe(universe_path)
+    if allow_missing_snapshots and not (root / "manifest.json").exists():
+        if root.exists() and any(root.iterdir()):
+            raise StrategyDataError(
+                f"Non-empty MarketCap store has no manifest: {root}"
+            )
+        rows = pd.DataFrame(columns=["date", "ticker", "market_cap"])
+        rows.attrs["session_counts"] = {
+            day.isoformat(): {
+                "market_cap_available_count": 0,
+                "market_cap_missing_ticker_count": len(universe),
+            }
+            for day in requested
+        }
+        return rows
     try:
         manifest = validate_market_cap_dataset(root, universe_path=universe_path)
         missing = [
@@ -390,7 +413,7 @@ def load_strategy_market_cap(
             for day in requested
             if day.isoformat() not in manifest["snapshots"]
         ]
-        if missing:
+        if missing and not allow_missing_snapshots:
             raise StrategyDataError(
                 f"MarketCap snapshots unavailable for {len(missing)} target session(s): "
                 + ", ".join(missing[:10])
@@ -403,15 +426,12 @@ def load_strategy_market_cap(
         raise StrategyDataError(
             f"MarketCap data unavailable for target sessions {requested[0]}..{requested[-1]}: {exc}"
         ) from exc
-    rows = rows.loc[rows["date"].isin(requested)].copy()
+    rows = rows.loc[rows["date"].isin(requested) & rows["ticker"].isin(universe)].copy()
+    counts = rows.groupby("date")["ticker"].nunique()
     rows.attrs["session_counts"] = {
         day.isoformat(): {
-            "market_cap_available_count": manifest["snapshots"][day.isoformat()][
-                "stored_ticker_count"
-            ],
-            "market_cap_missing_ticker_count": manifest["snapshots"][day.isoformat()][
-                "missing_ticker_count"
-            ],
+            "market_cap_available_count": int(counts.get(day, 0)),
+            "market_cap_missing_ticker_count": len(universe) - int(counts.get(day, 0)),
         }
         for day in requested
     }
@@ -510,6 +530,7 @@ def load_strategy_price_history(
     projecting tickers; passing candidates as its allowlist would be invalid.
     """
 
+    require_no_incomplete_activation(prices_root.parent.parent)
     load_start = resolve_strategy_sessions(start_date or end_date, required_sessions)[0]
     available_years = sorted(
         int(path.parent.name.removeprefix("year="))
@@ -568,7 +589,7 @@ def _normalize_rps_rows(
         raise ValueError(f"RPS snapshots are missing columns: {missing}")
     source["date"] = normalize_date_values(source["date"])
     source["ticker"] = source["ticker"].astype(str)
-    source = source.loc[source["date"].isin(sessions) & source["ticker"].isin(tickers)]
+    source = source.loc[source["date"].isin(sessions)]
     if bool(source.duplicated(["date", "ticker"]).any()):
         raise ValueError("RPS snapshots contain duplicate date/ticker rows")
     return source.set_index(["date", "ticker"])
@@ -586,19 +607,15 @@ def load_or_calculate_rps(
     rps_snapshots: pd.DataFrame | None = None,
     result_tickers: tuple[str, ...] | None = None,
 ) -> pd.DataFrame:
-    """Reuse supplied/stored RPS and batch-calculate only missing sessions.
+    """Reuse only complete, identity-matched RPS cross sections.
 
-    Injected rows override stored values; INVALID_RPS (-1) is an available
-    calculation result, not a missing snapshot. Explicit NaN inputs also
-    remain unavailable, preserving strategy injection behavior. Missing horizons are filled
-    from the unchanged generic RPS engine. Returns/base dates are retained so
-    an orchestrator can persist the same full snapshot once. A complete
-    injected frame avoids both storage reads and recalculation.
-
-    If price_rows is supplied, it must contain the entire Universe and every
-    required RPS base session, never only a strategy's candidate prices.
+    A horizon is reusable only if every target Universe ticker is present for
+    that session. Partial rankings are discarded as a whole, never patched with
+    newly calculated ranks. Explicit NaN and INVALID_RPS remain valid results in
+    a complete injected cross section. Projection happens after full validation.
     """
 
+    require_no_incomplete_activation(prices_root.parent.parent)
     horizons = _normalize_lookbacks(lookbacks)
     session_tuple = tuple(sorted(set(sessions)))
     if not session_tuple:
@@ -612,34 +629,84 @@ def load_or_calculate_rps(
         raise RpsTickerNotFoundError(
             f"Requested result tickers are outside the Universe: {unknown}"
         )
+    target_manifest = None
+    path = prices_root / "manifest.json"
+    if path.is_file():
+        candidate = load_manifest(path)
+        try:
+            validate_universe_identity(candidate, complete_universe)
+        except DatasetIdentityError:
+            # Explicit standalone fixtures may supply their own complete price
+            # frame. A rebuilt dataset can never be bypassed this way.
+            if universe is None or candidate.get("rebuild_id") is not None:
+                raise
+        else:
+            if universe is None or candidate.get("rebuild_id") is not None:
+                require_runtime_identity(candidate, universe_path)
+            target_manifest = candidate
     columns = [f"rps{value}" for value in horizons]
     expected = pd.MultiIndex.from_product(
-        [session_tuple, tickers], names=["date", "ticker"]
+        [session_tuple, complete_universe], names=["date", "ticker"]
     )
     stored = pd.DataFrame(index=expected, columns=columns, dtype="float64")
-    covered = pd.DataFrame(False, index=expected, columns=columns)
+    covered: set[tuple[date, str]] = set()
 
-    def fill_missing(rows: pd.DataFrame) -> None:
-        normalized = _normalize_rps_rows(rows, sessions=session_tuple, tickers=tickers)
-        row_present = expected.isin(normalized.index)
-        for column in normalized:
-            incoming = normalized[column].reindex(expected)
-            if column not in stored:
-                stored[column] = incoming
-                covered[column] = row_present
-            else:
-                replace = row_present & ~covered[column]
-                stored[column] = stored[column].where(~replace, incoming)
-                covered[column] |= row_present
+    def fill_complete(rows: pd.DataFrame) -> None:
+        normalized = _normalize_rps_rows(
+            rows, sessions=session_tuple, tickers=complete_universe
+        )
+        for day, daily in normalized.groupby(level="date", sort=False):
+            if set(daily.index.get_level_values("ticker")) != set(complete_universe):
+                continue
+            for column in columns:
+                if column not in daily or (day, column) in covered:
+                    continue
+                related = [column]
+                horizon = column.removeprefix("rps")
+                related += [
+                    name
+                    for name in (f"return_{horizon}", f"rps{horizon}_base_date")
+                    if name in daily
+                ]
+                for name in related:
+                    if name not in stored:
+                        stored[name] = pd.Series(
+                            index=expected, dtype=daily[name].dtype
+                        )
+                    stored.loc[daily.index, name] = daily[name]
+                covered.add((day, column))
 
-    if rps_snapshots is not None:
-        fill_missing(rps_snapshots)
-    missing = ~covered.loc[:, columns].all(axis="columns")
-    if bool(missing.any()) and rps_root is not None:
+    def injected_identity_matches(rows: pd.DataFrame) -> bool:
+        context = rows.attrs
+        if target_manifest is not None:
+            if context.get("rebuild_id") != target_manifest.get("rebuild_id"):
+                return False
+            stamped = context.get("universe_sha256")
+            if stamped is not None and stamped != target_manifest["universe_sha256"]:
+                return False
+        elif context.get("rebuild_id") is not None:
+            return False
+        members = context.get("universe_tickers")
+        return members is None or set(members) == set(complete_universe)
+
+    if rps_snapshots is not None and injected_identity_matches(rps_snapshots):
+        fill_complete(rps_snapshots)
+    if len(covered) < len(session_tuple) * len(columns) and rps_root is not None:
         if (rps_root / RPS_MANIFEST_NAME).is_file():
-            fill_missing(
+            from momentum_screener.rps_storage import load_rps_manifest
+
+            cached_manifest = load_rps_manifest(rps_root)
+            validate_universe_identity(cached_manifest, complete_universe)
+            if target_manifest is None:
+                if cached_manifest.get("rebuild_id") is not None:
+                    raise DatasetIdentityError(
+                        "Cannot verify RPS generation without Prices manifest"
+                    )
+            else:
+                require_same_generation(target_manifest, cached_manifest)
+            fill_complete(
                 read_rps_history(
-                    tickers=tickers,
+                    tickers=None,
                     start_date=session_tuple[0],
                     end_date=session_tuple[-1],
                     root=rps_root,
@@ -650,27 +717,40 @@ def load_or_calculate_rps(
                 f"Non-empty RPS root has no valid manifest: {rps_root}"
             )
 
-    missing = ~covered.loc[:, columns].all(axis="columns")
     missing_sessions = tuple(
-        sorted(set(stored.index.get_level_values("date")[missing]))
+        day
+        for day in session_tuple
+        if any((day, column) not in covered for column in columns)
     )
     if missing_sessions:
-        fill_missing(
-            calculate_rps_snapshots(
-                missing_sessions,
-                lookbacks=horizons,
-                prices_root=prices_root,
-                universe_path=universe_path,
-                price_rows=price_rows,
-                universe=complete_universe,
-                result_tickers=result_tickers,
-            ),
+        calculated = calculate_rps_snapshots(
+            missing_sessions,
+            lookbacks=horizons,
+            prices_root=prices_root,
+            universe_path=universe_path,
+            price_rows=price_rows,
+            universe=complete_universe,
+            result_tickers=None,
         )
-    result = stored.reset_index().sort_values(
+        fill_complete(calculated)
+    if len(covered) != len(session_tuple) * len(columns):
+        raise StrategyDataError(
+            "RPS calculation did not return complete target cross sections"
+        )
+    result = stored.reset_index()
+    result = result.loc[result["ticker"].isin(tickers)].sort_values(
         ["date", "ticker"], kind="mergesort", ignore_index=True
     )
     for column in columns:
         result[column] = pd.to_numeric(result[column], errors="coerce").astype(
             "float64"
+        )
+    result.attrs["universe_tickers"] = complete_universe
+    if target_manifest is not None:
+        result.attrs.update(
+            {
+                name: target_manifest.get(name)
+                for name in ("rebuild_id", "universe_hash_version", "universe_sha256")
+            }
         )
     return result

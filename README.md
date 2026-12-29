@@ -50,7 +50,8 @@ uv run python -m momentum_screener.company_metadata refresh --force
 
 Historical Screening Engine 支持任意自然日闭区间 `[start_date, end_date]`，批量回放
 Monthly Reversal 6.2 和顺向火车2，自动处理交易日和 warmup。
-输出是可删除重建的 derived signal store（默认 `data/signals/`），包含匹配股票完整
+输出是可删除重建的 derived signal store（legacy 默认 `data/signals/`，Full Rebuild 后按
+`data/signals/_generations/<rebuild_id>/` 隔离），包含匹配股票完整
 diagnostics 及零匹配日期 coverage；它不模拟交易或计算策略绩效。
 
 ```bash
@@ -97,7 +98,19 @@ UI 点击 **Load Signals** 后，CSV 中的 `blue_diamond` 自动进入 Strategi
 
 默认持久化 RPS horizons 为 **20 / 50 / 120 / 250**（`rps_v2`），计算、wide schema 与校验
 从同一配置生成。旧 `rpsData` 需要一次性迁移，保留既有指标，仅补算缺少的 horizon。
-新增独立的 **point-in-time daily market-cap snapshot**：固定 Universe，按成功 price session
+新增独立的 **point-in-time daily market-cap snapshot**：每日查询当前 active Universe，按成功 price session
 保存到 `data/processed/market_cap/`，并通过 `marketCapData` Release 保留历史；缺失值显式报告。
-每日刷新目标 session，并重试前 7 个日历日内已有 snapshot 的缺失观察，不做零值或相邻日填充。
+每日仅刷新真实对应的当前 settled session，同日重试保留已经取得的有效值；今天的市值不会
+改写日期后填入过去缺失的 snapshot。历史允许保留已退出股票，新加入股票没有历史观察时保持 NaN。
 [迁移命令与 MarketCap bootstrap](docs/github-actions-data-bootstrap.md#existing-rps_v1-one-time-migration-before-enabling-daily-jobs)。
+
+## Universe Full Rebuild
+
+每日 Actions 继续增量更新当前股票池；定期股票池变更通过手动 Full Rebuild 完成。最新 Top N
+候选（默认 2000）与旧股票池合并，只移除有证据确认退市或人工排除的股票，最终数量可超过 2000。
+重建在独立 staging 中重新下载 2016 年以来 Prices 并重算全部 RPS，共享新的 `rebuild_id`；
+MarketCap 历史和已有研究文件保留。只有显式确认才激活本地或替换远端 Release。
+
+暂停 Actions、冻结计划、续传、完整验收、Git/Release 切换、恢复及回滚命令见
+[Universe Full Rebuild 操作指南](docs/full-rebuild.md)。新历史排名使用最新股票池，存在
+survivorship bias，不是严格的 point-in-time backtest。

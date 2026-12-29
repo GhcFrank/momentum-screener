@@ -16,11 +16,14 @@ import pytest
 
 import momentum_screener.historical_screening as engine
 import momentum_screener.strategy_data as data
+from momentum_screener.dataset_identity import (
+    ordered_universe_sha256 as universe_sha256,
+)
+from momentum_screener.dataset_identity import universe_identity_fields
 from momentum_screener.monthly_reversal import (
     calculate_monthly_reversal_features,
     evaluate_monthly_reversal,
 )
-from momentum_screener.prices import universe_sha256
 from momentum_screener.signal_store import (
     COMMON_COLUMNS,
     get_signal_calendar,
@@ -509,6 +512,33 @@ def test_strategy_config_metadata_and_selection(dataset: HistoricalDataset) -> N
     assert json.loads(calendar.iloc[0]["config_json"])["rps_sum_threshold"] == 199.0
     assert calendar["input_fingerprint"].isna().all()
     assert calendar["universe_hash"].eq(universe_sha256(dataset.universe)).all()
+
+
+def test_rebuild_signals_use_new_namespace_and_preserve_existing_research(
+    dataset: HistoricalDataset,
+) -> None:
+    old = dataset.run(strategies="trend_reacceleration")
+    preserved = {
+        path.relative_to(old.output_store): path.read_bytes()
+        for path in old.output_store.rglob("*.parquet")
+    }
+    identity = universe_identity_fields(dataset.universe, rebuild_id="new_generation")
+    path = dataset.prices_root / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(identity)
+    path.write_text(json.dumps(manifest))
+    (dataset.universe_path.parent / "dataset_identity.json").write_text(
+        json.dumps(identity)
+    )
+    dataset.rps.attrs.update(identity)
+    rebuilt = dataset.run(strategies="trend_reacceleration")
+    assert rebuilt.output_store == old.output_store / "_generations" / "new_generation"
+    for relative, content in preserved.items():
+        assert (old.output_store / relative).read_bytes() == content
+    coverage = get_signal_calendar(
+        "2026-09-02", "2026-09-04", root=rebuilt.output_store
+    )
+    assert coverage["input_fingerprint"].notna().all()
 
 
 @pytest.mark.parametrize("strategies", [[], ["unknown"]])

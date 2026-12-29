@@ -569,7 +569,10 @@ def screen_daily_watch_3(
     universe = load_universe(universe_path)
     caps = (
         load_strategy_market_cap(
-            (requested,), root=market_cap_root, universe_path=universe_path
+            (requested,),
+            root=market_cap_root,
+            universe_path=universe_path,
+            allow_missing_snapshots=not apply_turnover_filter,
         )
         if market_cap_rows is None
         else _injected_market_cap_rows(
