@@ -259,10 +259,6 @@ def _source_spec(
         source, manifest_path = _read_remote_manifest(
             client, releases[kind], kind, temporary
         )
-        if source != plan["source_manifests"].get(kind):
-            raise RebuildPublicationError(
-                f"Remote {kind} changed from the rebuild plan baseline"
-            )
         if source is not None and source["latest_session"] > plan["target_session"]:
             raise RebuildPublicationError(
                 f"Remote {kind} is newer than the rebuilt target session"
@@ -480,62 +476,6 @@ def _set_marker(
 
 def _client(client: GitHubClient | None) -> GitHubClient:
     return client or GitHubClient(token=resolve_github_token())
-
-
-def verify_remote_baseline(
-    *,
-    plan: Mapping[str, Any],
-    repository: str = DEFAULT_REPOSITORY,
-    client: GitHubClient | None = None,
-    require_paused: bool = True,
-) -> dict[str, Any]:
-    """Read-only activation precondition against the plan's remote baseline."""
-    github = _client(client)
-    repository = resolve_repository(repository)
-    if require_paused:
-        _require_paused(github, repository)
-    with tempfile.TemporaryDirectory(prefix="rebuild-baseline-") as temp:
-        temporary = Path(temp)
-        releases = _get_releases(github, repository)
-        manifest_hashes: dict[str, str | None] = {}
-        for kind in DATASETS:
-            manifest, path = _read_remote_manifest(
-                github, releases[kind], kind, temporary
-            )
-            if manifest != plan["source_manifests"].get(kind):
-                raise RebuildPublicationError(
-                    f"Remote {kind} changed from the rebuild plan baseline"
-                )
-            if manifest is None:
-                manifest_hashes[kind] = None
-                continue
-            if manifest["latest_session"] > plan["target_session"]:
-                raise RebuildPublicationError(
-                    f"Remote {kind} is newer than the rebuilt target session"
-                )
-            assert path is not None
-            manifest_hashes[kind] = calculate_sha256(path)
-            assets = _release_asset_index(releases[kind])
-            for asset in manifest["assets"].values():
-                if _remote_record(
-                    github, assets.get(asset["asset_name"]), temporary
-                ) != _asset_record(asset):
-                    raise RebuildPublicationError(
-                        f"Remote {kind} size/hash mismatch: {asset['asset_name']}"
-                    )
-        marker = _load_marker(github, releases["prices"], temporary)
-        if marker is not None and marker.get("status") not in {
-            "complete",
-            "rolled_back",
-        }:
-            raise RebuildPublicationError("An unfinished publication blocks activation")
-        return {
-            "success": True,
-            "repository": repository,
-            "target_session": plan["target_session"],
-            "manifest_sha256": manifest_hashes,
-            "workflow_paused_verified": require_paused,
-        }
 
 
 def publish_rebuild(

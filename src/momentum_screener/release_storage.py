@@ -240,7 +240,13 @@ def runtime_dataset_identity(
     expected = DatasetIdentity(
         schema_version=DATASET_SCHEMA_VERSION,
         universe_sha256=str(identity_fields["universe_sha256"]),
-        requested_start=DEFAULT_BACKFILL_START.isoformat(),
+        requested_start=(
+            json.loads(
+                (universe_path.parent / "dataset_identity.json").read_text()
+            ).get("requested_start", DEFAULT_BACKFILL_START.isoformat())
+            if (universe_path.parent / "dataset_identity.json").is_file()
+            else DEFAULT_BACKFILL_START.isoformat()
+        ),
         universe_ticker_count=len(tickers),
         universe_hash_version=str(
             identity_fields.get("universe_hash_version", LEGACY_HASH_VERSION)

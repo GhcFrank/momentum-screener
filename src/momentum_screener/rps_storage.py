@@ -85,7 +85,7 @@ def rps_schema(lookbacks: Sequence[int] = RPS_LOOKBACKS) -> pa.Schema:
         [
             pa.field("date", pa.date32(), nullable=False),
             pa.field("ticker", pa.string(), nullable=False),
-            *(pa.field(f"rps{n}", pa.float64(), nullable=False) for n in horizons),
+            *(pa.field(f"rps{n}", pa.float64(), nullable=True) for n in horizons),
             *(pa.field(f"return_{n}", pa.float64(), nullable=True) for n in horizons),
             *(
                 pa.field(f"rps{n}_base_date", pa.date32(), nullable=False)
@@ -143,15 +143,18 @@ def normalize_rps_rows(
     if bool(result["ticker"].isna().any()) or bool(result["ticker"].eq("").any()):
         raise RpsStorageError("RPS ticker must be a non-empty string")
     for column in (f"rps{n}" for n in lookbacks):
-        result[column] = pd.to_numeric(result[column], errors="coerce").astype(
-            "float64"
-        )
+        try:
+            result[column] = pd.to_numeric(result[column], errors="raise").astype(
+                "float64"
+            )
+        except (TypeError, ValueError) as exc:
+            raise RpsStorageError(f"{column} must be numeric or null") from exc
         valid = result[column].eq(INVALID_RPS) | result[column].between(0, 100)
         if not bool(
-            (result[column].notna() & np.isfinite(result[column]) & valid).all()
+            (result[column].isna() | (np.isfinite(result[column]) & valid)).all()
         ):
             raise RpsStorageError(
-                f"{column} must be finite INVALID_RPS or within 0..100"
+                f"{column} must be null, finite INVALID_RPS or within 0..100"
             )
     for column in (f"return_{n}" for n in lookbacks):
         result[column] = pd.to_numeric(result[column], errors="coerce").astype(
@@ -186,7 +189,10 @@ def validate_rps_partition(
         table = pq.read_table(path)
     except (OSError, pa.ArrowException) as exc:
         raise RpsStorageError(f"Unable to read RPS partition {path}: {exc}") from exc
-    if not table.schema.equals(rps_schema(lookbacks), check_metadata=False):
+    expected_schema = rps_schema(lookbacks)
+    if [(field.name, field.type) for field in table.schema] != [
+        (field.name, field.type) for field in expected_schema
+    ]:
         raise RpsStorageError(f"RPS partition has unexpected schema: {path}")
     if table.num_rows == 0:
         raise RpsStorageError(f"RPS partition cannot be empty: {path}")
@@ -456,6 +462,9 @@ def persist_rps_snapshot(
     """Idempotently upsert one complete-Universe RPS snapshot."""
 
     rows = normalize_rps_rows(snapshot)
+    if runtime_universe_identity(universe_path).get("rebuild_id") is not None:
+        columns = [f"rps{n}" for n in RPS_LOOKBACKS]
+        rows[columns] = rows[columns].replace(INVALID_RPS, np.nan)
     dates = rows["date"].unique().tolist()
     if len(dates) != 1:
         raise RpsStorageError("Daily RPS persistence requires exactly one session")
@@ -844,6 +853,9 @@ def backfill_rps_history(
     )
     if history.empty:
         raise RpsStorageError("Historical RPS backfill produced no rows")
+    if rebuild_id is not None:
+        columns = [f"rps{n}" for n in RPS_LOOKBACKS]
+        history[columns] = history[columns].replace(INVALID_RPS, np.nan)
 
     root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".rps-backfill-", dir=root.parent) as temp:
@@ -872,6 +884,10 @@ def backfill_rps_history(
             identity=runtime_universe_identity(universe_path),
         )
         manifest["requested_start"] = start_date.isoformat()
+        if rebuild_id is not None:
+            manifest["source_prices_sha256"] = calculate_sha256(
+                prices_root / "manifest.json"
+            )
         validate_rps_manifest(manifest)
         write_json_atomically(staging / RPS_MANIFEST_NAME, manifest)
         relative_paths = [

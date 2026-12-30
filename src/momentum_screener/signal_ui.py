@@ -29,6 +29,17 @@ STRATEGY_DISPLAY_NAMES = {
 }
 
 
+def default_signal_path(
+    *,
+    prices_root: Path = Path("data/processed/prices"),
+    signal_root: Path = Path("data/signals"),
+) -> str:
+    from momentum_screener.generation_context import current_signal_root
+
+    directory = current_signal_root(signal_root, prices_root=prices_root) / "csv"
+    return str(directory) if directory.is_dir() else DEFAULT_SIGNAL_PATH
+
+
 def render_app() -> None:
     import pandas as pd
     import pyarrow as pa
@@ -119,8 +130,16 @@ def render_app() -> None:
     )
 
     with st.sidebar:
-        if "signal_paths_input" not in st.session_state:
-            st.session_state["signal_paths_input"] = DEFAULT_SIGNAL_PATH
+        default_path = default_signal_path()
+        previous_default = st.session_state.get(
+            "signal_default_path", DEFAULT_SIGNAL_PATH
+        )
+        if (
+            "signal_paths_input" not in st.session_state
+            or st.session_state["signal_paths_input"] == previous_default
+        ):
+            st.session_state["signal_paths_input"] = default_path
+        st.session_state["signal_default_path"] = default_path
         paths_text = st.text_area(
             "Signal CSV files or folders",
             key="signal_paths_input",
@@ -259,17 +278,13 @@ def render_app() -> None:
                     }
                 )
                 st.dataframe(
-                    details.loc[
-                        :, ["Signal Date", "Strategy", "Ticker", "Saved At"]
-                    ],
+                    details.loc[:, ["Signal Date", "Strategy", "Ticker", "Saved At"]],
                     hide_index=True,
                     width="stretch",
                 )
             st.download_button(
                 "Download Notebook CSV",
-                data=notebook.to_csv(index=False, lineterminator="\n").encode(
-                    "utf-8"
-                ),
+                data=notebook.to_csv(index=False, lineterminator="\n").encode("utf-8"),
                 file_name="signal_notebook.csv",
                 mime="text/csv",
                 disabled=notebook.empty,
@@ -385,9 +400,7 @@ def render_app() -> None:
             st.session_state["signal_notebook"] = None
             st.session_state["signal_notebook_error"] = str(exc)
             notebook_error = str(exc)
-            notebook_feedback_slot.error(
-                f"Unable to save Research Notebook: {exc}"
-            )
+            notebook_feedback_slot.error(f"Unable to save Research Notebook: {exc}")
         else:
             st.session_state["signal_notebook"] = notebook
             st.session_state.pop("signal_notebook_error", None)
@@ -409,9 +422,7 @@ def render_app() -> None:
             ).sum()
         )
         if saved_count:
-            notebook_status_slot.caption(
-                f"Notebook: {saved_count} saved tickers"
-            )
+            notebook_status_slot.caption(f"Notebook: {saved_count} saved tickers")
     if not tickers:
         st.info("All matching tickers are hidden for this selection.")
         render_research_notebook()

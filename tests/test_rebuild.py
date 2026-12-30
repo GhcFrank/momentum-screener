@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -176,59 +177,66 @@ def test_legacy_discovery_preview_cannot_overwrite_official_review(
     assert not (data / "universe/preview.csv").exists()
 
 
-def test_confirmed_delisting_and_manual_exclusions_need_evidence(
+def test_membership_uses_directory_and_exclusions_without_identity_reviews(
     tmp_path: Path,
 ) -> None:
     data = tmp_path / "data"
-    seed(data, ("AAA", "BBB", "DDD"))
+    seed(data, ("AAA", "BBB", "DDD", "GONE"))
     (data / "universe/exclude_tickers.txt").write_text("DDD\n")
-    evidence = tmp_path / "delist.json"
-    evidence.write_text(
-        json.dumps(
-            [
-                {
-                    "ticker": "AAA",
-                    "status": "confirmed_delisted",
-                    "source_url": "https://example.test/listing-notice",
-                    "confirmed_at": "2017-04-30T12:00:00Z",
-                    "reason": "Exchange notice",
-                }
-            ]
-        )
+    listings = directory(("AAA", "BBB", "CCC", "DDD"))
+    listings.records["AAA"] = replace(
+        listings.records["AAA"],
+        security_name="Renamed & Reorganized, Inc. Class A",
+        listing_exchange="Texas Stock Exchange",
     )
     result = rebuild.plan_rebuild(
         data_root=data,
         target_size=2,
         now=NOW,
         candidate_records=records(("BBB", "CCC")),
-        symbol_directory=directory(("BBB", "CCC")),
-        confirmed_delistings=evidence,
-        allow_large_removal=True,
+        symbol_directory=listings,
         cap_provider=lambda tickers: {},
     )
-    assert (
-        result["confirmed_delisted_count"] == 1 and result["manual_excluded_count"] == 1
-    )
-    assert prices.load_universe(
-        Path(result["rebuild_root"]) / "universe/universe.csv"
-    ) == ("BBB", "CCC")
-    data2 = tmp_path / "other"
-    seed(data2)
-    result2 = rebuild.plan_rebuild(
-        data_root=data2,
-        target_size=2,
-        now=NOW,
-        candidate_records=records(("BBB", "CCC")),
-        symbol_directory=directory(("BBB", "CCC")),
-        cap_provider=lambda tickers: {},
-    )
-    assert "AAA" in prices.load_universe(
-        Path(result2["rebuild_root"]) / "universe/universe.csv"
-    )
-    assert (
-        "listing_status_unconfirmed_retained"
-        in (Path(result2["rebuild_root"]) / "plan/review_required.csv").read_text()
-    )
+    root = Path(result["rebuild_root"])
+    assert set(prices.load_universe(root / "universe/universe.csv")) == {
+        "AAA",
+        "BBB",
+        "CCC",
+    }
+    assert result["removed_count"] == 2 and result["manual_excluded_count"] == 1
+    assert universe.validate_universe_file(root / "universe/universe.csv")["rows"] == 3
+    removed = {
+        row["ticker"]: row["reason"]
+        for row in rebuild._read_csv(root / "plan/removed_tickers.csv")
+    }
+    assert removed == {
+        "GONE": "absent_from_current_directory",
+        "DDD": "manual_exclusion",
+    }
+    assert not (root / "plan/review_required.csv").exists()
+
+
+def test_downloaded_directory_must_be_complete(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    seed(data)
+    before = rebuild._snapshot(data)
+
+    def truncated(url: str, timeout: float) -> bytes:
+        if "nasdaqlisted" in url:
+            return b"Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\nAAA|AAA Common Stock|Q|N|N|100|N|N\n"
+        return b"ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\nBBB|BBB Common Stock|F|BBB|N|100|N|BBB\n"
+
+    with pytest.raises(rebuild.RebuildError, match="Incomplete Symbol Directory"):
+        rebuild.plan_rebuild(
+            data_root=data,
+            now=NOW,
+            candidate_records=records(("AAA", "BBB")),
+            target_size=2,
+            directory_download_func=truncated,
+        )
+    assert rebuild._snapshot(data) == before
+    assert universe._OTHER_EXCHANGE_NAMES["F"] == "Texas Stock Exchange"
+    assert "Texas Stock Exchange" not in universe.ALLOWED_LISTING_EXCHANGES
 
 
 def test_dynamic_size_2150_and_reordering_validate(tmp_path: Path) -> None:
@@ -325,8 +333,6 @@ def test_download_failure_resumes_valid_batches_and_never_touches_official_data(
 def test_full_staging_validate_activate_daily_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import momentum_screener.rebuild_publication as publication
-
     data = tmp_path / "data"
     seed(data)
     from momentum_screener.market_cap_storage import refresh_market_cap_snapshot
@@ -366,9 +372,6 @@ def test_full_staging_validate_activate_daily_and_rollback(
     )
     assert report["metadata_coverage"]["active_universe_size"] == 3
     assert (root / "reports/email-preview.txt").stat().st_size > 0
-    monkeypatch.setattr(
-        publication, "verify_remote_baseline", lambda **kwargs: {"success": True}
-    )
     assert rebuild.activate_rebuild(data_root=data, rebuild_id=plan["rebuild_id"])[
         "dry_run"
     ]
@@ -418,7 +421,7 @@ def test_full_staging_validate_activate_daily_and_rollback(
     assert (data / "signals/old-research.csv").read_bytes() == original_signals
 
 
-def test_wrong_prices_generation_fails_rps_before_read_and_stale_baseline_blocks_run(
+def test_wrong_prices_generation_fails_rps_before_read(
     tmp_path: Path,
 ) -> None:
     data = tmp_path / "data"
@@ -437,17 +440,11 @@ def test_wrong_prices_generation_fails_rps_before_read_and_stale_baseline_blocks
             universe_path=root / "universe/universe.csv",
             rebuild_id=plan["rebuild_id"],
         )
-    (data / "universe/exclude_tickers.txt").write_text("BBB\n")
-    with pytest.raises(rebuild.RebuildError, match="Official inputs changed"):
-        rebuild.run_rebuild(
-            data_root=data, rebuild_id=plan["rebuild_id"], download_func=download
-        )
 
 
 def test_interrupted_activation_recovers_missing_destination_and_marker_blocks_readers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import momentum_screener.rebuild_publication as publication
     import momentum_screener.storage_manifest as storage
     from momentum_screener.generation_context import require_no_incomplete_activation
 
@@ -456,9 +453,6 @@ def test_interrupted_activation_recovers_missing_destination_and_marker_blocks_r
     plan, _root = build(data)
     rebuild.validate_rebuild(data_root=data, rebuild_id=plan["rebuild_id"])
     original = (data / "universe/universe.csv").read_bytes()
-    monkeypatch.setattr(
-        publication, "verify_remote_baseline", lambda **kwargs: {"success": True}
-    )
     real_replace = storage.os.replace
 
     def process_dies(source: Any, destination: Any) -> None:
@@ -481,40 +475,172 @@ def test_interrupted_activation_recovers_missing_destination_and_marker_blocks_r
     require_no_incomplete_activation(data)
 
 
-def test_truncated_successful_response_is_quarantined_and_retried(
+def test_manifest_with_low_target_coverage_retries_only_incomplete_batch(
     tmp_path: Path,
 ) -> None:
     data = tmp_path / "data"
     seed(data)
     plan = make_plan(data)
+    root = Path(plan["rebuild_root"])
     before = rebuild._snapshot(data)
 
-    def truncated(**kwargs: Any) -> pd.DataFrame:
+    def stale(**kwargs: Any) -> pd.DataFrame:
         rows = download(**kwargs)
-        return rows.iloc[30:] if kwargs["tickers"] == ["CCC"] else rows
+        return rows.iloc[:-1] if kwargs["tickers"] == ["CCC"] else rows
 
     arguments = {
         "data_root": data,
         "rebuild_id": plan["rebuild_id"],
         "batch_size": 1,
         "pause_seconds": 0,
-        "first_trade_provider": lambda ticker: date(2010, 1, 1),
         "metadata_provider": lambda ticker: {},
     }
-    with pytest.raises(rebuild.HistoryCompletenessError):
-        rebuild.run_rebuild(download_func=truncated, **arguments)
-    assert rebuild._snapshot(data) == before
+    with pytest.raises(prices.DataValidationError, match="coverage"):
+        rebuild.run_rebuild(download_func=stale, **arguments)
+    assert (root / "prices/manifest.json").is_file()
     calls = []
 
     def complete(**kwargs: Any) -> pd.DataFrame:
         calls.extend(kwargs["tickers"])
         return download(**kwargs)
 
-    assert rebuild.run_rebuild(download_func=complete, **arguments)["status"] == "built"
-    assert calls == ["CCC"]
-    assert list(
-        (Path(plan["rebuild_root"]) / "quarantine").glob("*/prices/manifest.json")
+    summary = rebuild.full_rebuild(download_func=complete, **arguments)
+    assert calls == ["CCC"] and summary["validation_passed"]
+    assert rebuild._snapshot(data) == before
+
+
+def test_full_allows_ipo_and_custom_start_without_old_data_or_github(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from momentum_screener.release_storage import GitHubClient, runtime_dataset_identity
+    from momentum_screener.signal_ui import default_signal_path
+
+    monkeypatch.setattr(
+        GitHubClient,
+        "__init__",
+        lambda *args, **kwargs: pytest.fail("Local rebuild must be offline"),
     )
+    data = tmp_path / "data"
+    seed(data)
+    before = rebuild._snapshot(data)
+
+    def with_ipo(**kwargs: Any) -> pd.DataFrame:
+        rows = download(**kwargs)
+        rows.loc[rows.index[:-5], "CCC"] = np.nan
+        return rows
+
+    summary = rebuild.full_rebuild(
+        data_root=data,
+        target_size=2,
+        start=date(2016, 5, 1),
+        now=NOW,
+        candidate_records=records(("BBB", "CCC")),
+        symbol_directory=directory(("AAA", "BBB", "CCC")),
+        cap_provider=lambda tickers: {},
+        download_func=with_ipo,
+        metadata_provider=lambda ticker: {},
+        pause_seconds=0,
+    )
+    root = Path(summary["rebuild_root"])
+    plan = rebuild.load_plan(root)
+    assert summary["validation_passed"] and summary["universe"]["final_size"] == 3
+    assert summary["prices"]["start"] == "2016-05-01"
+    history = rps_storage.read_rps_history(
+        root=root / "rps", start_date=date(2016, 5, 1), end_date=date(2017, 5, 1)
+    )
+    assert (
+        history.loc[history["ticker"].eq("CCC"), ["rps20", "rps50", "rps120", "rps250"]]
+        .isna()
+        .all()
+        .all()
+    )
+    for strategy in rebuild.HISTORICAL_STRATEGIES:
+        csv_path = (
+            root
+            / "signals/_generations"
+            / plan["rebuild_id"]
+            / "csv"
+            / f"{strategy}_signals.csv"
+        )
+        assert "signal_streak" in pd.read_csv(csv_path).columns
+        assert summary["signals"][strategy]["end"] == plan["target_session"]
+    assert rebuild._snapshot(data) == before
+    advanced = data / "processed/prices/manifest.json"
+    write_json_atomically(advanced, {"latest_session": "2017-05-02"})
+    with pytest.raises(rebuild.RebuildError, match="advanced"):
+        rebuild.activate_rebuild(
+            data_root=data, rebuild_id=plan["rebuild_id"], confirm=True
+        )
+    advanced.unlink()
+    rebuild.activate_rebuild(
+        data_root=data, rebuild_id=plan["rebuild_id"], confirm=True
+    )
+    assert default_signal_path(
+        prices_root=data / "processed/prices", signal_root=data / "signals"
+    ).endswith(f"{plan['rebuild_id']}/csv")
+    identity, _ = runtime_dataset_identity(universe_path=data / "universe/universe.csv")
+    assert identity.requested_start == "2016-05-01"
+    assert (data / "signals/old-research.csv").exists()
+    # The normal daily updater accepts the configured start and retains this generation.
+    assert prices.run_update(
+        universe_path=data / "universe/universe.csv",
+        prices_root=data / "processed/prices",
+        target_date=date(2017, 5, 2),
+        now=datetime(2017, 5, 3, tzinfo=UTC),
+        download_func=with_ipo,
+        pause_seconds=0,
+    )["local_update_success"]
+    rps_storage.update_daily_rps(
+        as_of_date=date(2017, 5, 2),
+        prices_root=data / "processed/prices",
+        root=data / "processed/rps",
+        universe_path=data / "universe/universe.csv",
+    )
+    latest = rps_storage.read_rps_snapshot(
+        date(2017, 5, 2), root=data / "processed/rps"
+    )
+    assert (
+        latest.loc[latest["ticker"].eq("CCC"), ["rps20", "rps50", "rps120", "rps250"]]
+        .isna()
+        .all()
+        .all()
+    )
+
+
+def test_small_missing_ticker_fraction_is_reported_not_fabricated(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "data"
+    tickers = tuple(f"S{index:02d}" for index in range(34))
+    seed(data, tickers)
+
+    def partly_empty(**kwargs: Any) -> pd.DataFrame:
+        rows = download(**kwargs)
+        return rows.drop(columns="S33", level=0, errors="ignore")
+
+    path = data / "universe/universe.csv"
+    root = tmp_path / "prices"
+    manifest = prices.run_backfill(
+        universe_path=path,
+        start_date=date(2017, 4, 28),
+        target_session=date(2017, 5, 1),
+        now=NOW,
+        output_root=root,
+        staging_root=tmp_path / "batches",
+        download_func=partly_empty,
+        pause_seconds=0,
+        minimum_ticker_coverage=0.97,
+        max_retries=0,
+    )
+    report = prices.validate_backfill_dataset(
+        root,
+        universe_path=path,
+        target_session=date(2017, 5, 1),
+        minimum_target_coverage=0.97,
+    )
+    assert manifest["no_data_ticker_count"] == report["no_data_ticker_count"] == 1
+    assert rebuild._read_csv(root / "download_failures.csv")[0]["ticker"] == "S33"
 
 
 def test_same_universe_rebuild_changes_generation_without_changing_four_signals(

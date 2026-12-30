@@ -377,6 +377,7 @@ def run_historical_screening(
     rps_snapshots: pd.DataFrame | None = None,
     trend_config: TrendReaccelerationConfig = DEFAULT_CONFIG,
     refresh_streaks: bool = True,
+    allow_missing_market_cap: bool = False,
 ) -> HistoricalScreeningResult:
     """Replay any natural-date interval in one batch and safely replace matches.
 
@@ -404,7 +405,10 @@ def run_historical_screening(
         # Validate all target sessions before price/RPS calculation or any store
         # replacement. Warmup price rows deliberately require no MarketCap.
         caps = load_strategy_market_cap(
-            sessions, root=market_cap_root, universe_path=universe_path
+            sessions,
+            root=market_cap_root,
+            universe_path=universe_path,
+            allow_missing_snapshots=allow_missing_market_cap,
         )
 
     lookbacks = tuple(sorted({value for item in selected for value in item.lookbacks}))

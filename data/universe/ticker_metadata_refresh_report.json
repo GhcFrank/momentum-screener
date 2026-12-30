@@ -1,0 +1,17 @@
+{
+  "failed_tickers": [
+    "FISV",
+    "LION",
+    "NIQ"
+  ],
+  "failure_report_path": "data/rebuild/20261230T003044Z-eb174a57856f/universe/ticker_metadata_failures.csv",
+  "industry_available_count": 2088,
+  "missing_industry_count": 3,
+  "missing_sector_count": 3,
+  "output_path": "data/rebuild/20261230T003044Z-eb174a57856f/universe/ticker_metadata.csv",
+  "report_path": "data/rebuild/20261230T003044Z-eb174a57856f/universe/ticker_metadata_refresh_report.json",
+  "request_failure_count": 3,
+  "requested_count": 126,
+  "sector_available_count": 2088,
+  "universe_count": 2091
+}

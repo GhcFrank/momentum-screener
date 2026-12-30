@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,6 @@ import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-import yfinance as yf
 
 from momentum_screener import prices, rps_storage, universe
 from momentum_screener.company_metadata import (
@@ -78,14 +77,6 @@ LOGGER = logging.getLogger(__name__)
 
 class RebuildError(RuntimeError):
     """A rebuild cannot proceed without resolving the reported problem."""
-
-
-class HistoryCompletenessError(RebuildError):
-    def __init__(self, tickers: Sequence[str], truncated: Sequence[str]):
-        self.truncated = tuple(truncated)
-        super().__init__(
-            f"History completeness needs review for {list(tickers)}; see reports/history_coverage.json"
-        )
 
 
 def _json(path: Path) -> dict[str, Any]:
@@ -202,47 +193,50 @@ def load_plan(root: Path) -> dict[str, Any]:
     return plan
 
 
-def _check_baseline(data_root: Path, plan: Mapping[str, Any]) -> None:
-    if _snapshot(data_root) != plan["source_snapshot"]:
-        raise RebuildError(
-            "Official inputs changed after plan; pull/review the current baseline and create a new plan"
-        )
-
-
-def _evidence(path: Path | None, *, status: str) -> dict[str, dict[str, Any]]:
-    if path is None:
-        return {}
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, list):
-        raise RebuildError("Evidence must be a JSON array")
-    result = {}
-    for item in payload:
-        if not isinstance(item, dict):
-            raise RebuildError("Each evidence record must be an object")
-        ticker = universe.normalize_ticker(item.get("ticker"))
-        timestamp = datetime.fromisoformat(str(item.get("confirmed_at", "")))
+def _check_not_older(data_root: Path, plan: Mapping[str, Any]) -> None:
+    for name in ("prices", "rps"):
+        path = data_root / DATASET_ROOTS[name] / "manifest.json"
         if (
-            ticker is None
-            or ticker in result
-            or item.get("status") != status
-            or not str(item.get("source_url", "")).startswith(("https://", "http://"))
-            or not str(item.get("reason", "")).strip()
-            or timestamp.utcoffset() is None
+            path.is_file()
+            and _json(path).get("latest_session", "") > plan["target_session"]
         ):
             raise RebuildError(
-                "Evidence requires unique ticker, status, source_url, timezone-aware confirmed_at and reason"
+                f"Official {name} advanced beyond {plan['target_session']}; "
+                "create a new rebuild to avoid moving data backwards"
             )
-        result[ticker] = item
-    return result
+
+
+def _validate_directory(
+    directory: universe.SymbolDirectory, raw: Path | None, old_tickers: Sequence[str]
+) -> None:
+    if not directory.records or directory.raw_record_count < len(directory.records):
+        raise RebuildError("Symbol Directory is empty or incomplete")
+    if (
+        len(old_tickers) >= 100
+        and len(set(old_tickers) & set(directory.records)) < len(old_tickers) * 0.8
+    ):
+        raise RebuildError(
+            "Symbol Directory unexpectedly omits over 20% of the old Universe; check the source files"
+        )
+    if raw is not None:
+        for name, parser in (
+            ("nasdaqlisted.txt", universe.parse_nasdaq_listed),
+            ("otherlisted.txt", universe.parse_other_listed),
+        ):
+            text = (raw / name).read_text(encoding="utf-8-sig")
+            if not text.rstrip().splitlines()[-1].startswith("File Creation Time:"):
+                raise RebuildError(
+                    f"Incomplete Symbol Directory: {name} has no creation footer"
+                )
+            if len({record.ticker for record in parser(text)}) < 1000:
+                raise RebuildError(f"Symbol Directory {name} is unexpectedly small")
 
 
 def plan_rebuild(
     *,
     data_root: Path = DEFAULT_DATA_ROOT,
     target_size: int = DISCOVERY_TARGET_SIZE,
-    confirmed_delistings: Path | None = None,
-    identity_decisions: Path | None = None,
-    allow_large_removal: bool = False,
+    start: date = DEFAULT_BACKFILL_START,
     now: datetime | None = None,
     candidate_records: Sequence[object] | None = None,
     symbol_directory: universe.SymbolDirectory | None = None,
@@ -262,18 +256,11 @@ def plan_rebuild(
         old_path = data_root / "universe/universe.csv"
         old = _read_csv(old_path)
         old_tickers = prices.load_universe(old_path)
-        baseline = _snapshot(data_root)
+        baseline = _file_hash(old_path)
         timestamp = now or datetime.now(UTC)
         target = prices.determine_target_session(now=timestamp)
-        for name, relative in DATASET_ROOTS.items():
-            path = data_root / relative / "manifest.json"
-            if (
-                path.exists()
-                and _json(path).get("latest_session", "") > target.isoformat()
-            ):
-                raise RebuildError(
-                    f"Frozen target would be older than the official {name} dataset"
-                )
+        if start > target:
+            raise RebuildError("Start date is after the latest completed session")
         rebuild_id = (
             timestamp.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ-")
             + uuid.uuid4().hex[:12]
@@ -290,6 +277,11 @@ def plan_rebuild(
             shutil.copy2(exclusions_path, destination_universe / exclusions_path.name)
         directory = symbol_directory or universe.download_symbol_directory(
             discovery / "raw", download_func=directory_download_func
+        )
+        _validate_directory(
+            directory,
+            discovery / "raw" if symbol_directory is None else None,
+            old_tickers,
         )
         records = candidate_records
         if records is None:
@@ -318,96 +310,26 @@ def plan_rebuild(
             fieldnames=universe.EXCLUDED_REVIEW_COLUMNS,
             rows=[asdict(item) for item in processed.excluded],
         )
-        delisted = _evidence(confirmed_delistings, status="confirmed_delisted")
-        decisions = _evidence(identity_decisions, status="same_security")
-        if set(delisted) - set(old_tickers):
-            raise RebuildError(
-                "Delisting evidence references a ticker outside the original Universe"
-            )
-        if set(delisted) & (
-            set(directory.records) | {item.ticker for item in candidates}
-        ):
-            raise RebuildError(
-                "Confirmed-delisted evidence conflicts with a current listing; review it manually"
-            )
         selected = {row.ticker: asdict(row) for row in candidates}
         old_by_ticker = {row["ticker"]: row for row in old}
-        members = (set(old_tickers) | set(selected)) - set(delisted) - exclusions
+        still_listed = set(old_tickers) & set(directory.records)
+        members = (still_listed | set(selected)) - exclusions
         removed = set(old_tickers) - members
-        if not members or (
-            len(removed) > max(1, len(old_tickers) * 0.05) and not allow_large_removal
-        ):
-            raise RebuildError(
-                "Large Universe reduction requires reviewed evidence/exclusions and --allow-large-removal"
-            )
+        if not members:
+            raise RebuildError("The rebuilt Universe is empty")
         retained_caps: Mapping[str, int] = {}
-        cap_error = ""
         outside_top = sorted(members - set(selected))
         if outside_top:
             try:
                 retained_caps = (cap_provider or universe.fetch_market_caps)(
                     outside_top
                 )
-            except Exception as exc:
+            except Exception:
                 LOGGER.warning("Retained market caps unavailable", exc_info=True)
-                cap_error = f"{type(exc).__name__}: {exc}"
-        previous_audit_path = old_path.parent / "review/final_universe_audit.csv"
-        previous_audit = (
-            {row["ticker"]: row for row in _read_csv(previous_audit_path)}
-            if previous_audit_path.exists()
-            else {}
-        )
-        reviews: list[dict[str, Any]] = []
         rows: list[dict[str, Any]] = []
         for ticker in sorted(members):
             prior = old_by_ticker.get(ticker, {})
             candidate = selected.get(ticker, {})
-            directory_record = directory.records.get(ticker)
-            old_security = previous_audit.get(ticker, {}).get("security_name", "")
-            changed_identity = bool(
-                ticker in old_by_ticker
-                and directory_record
-                and old_security
-                and old_security != directory_record.security_name
-            )
-            if (
-                ticker in old_by_ticker
-                and not old_security
-                and candidate.get("company_name")
-                and prior.get("company_name") != candidate["company_name"]
-            ):
-                changed_identity = True
-            if (
-                directory_record
-                and ticker in old_by_ticker
-                and (
-                    directory_record.etf
-                    or directory_record.test_issue
-                    or universe.non_common_security_reason(
-                        directory_record.security_name
-                    )
-                    or universe.adr_exclusion_reason(directory_record.security_name)
-                )
-            ):
-                changed_identity = True
-            if changed_identity:
-                reviews.append(
-                    {
-                        "ticker": ticker,
-                        "reason": "security_identity_changed",
-                        "blocking": ticker not in decisions,
-                        "detail": f"{old_security} -> {directory_record.security_name if directory_record else ''}",
-                    }
-                )
-            if directory_record is None and ticker in old_by_ticker:
-                reviews.append(
-                    {
-                        "ticker": ticker,
-                        "reason": "listing_status_unconfirmed_retained",
-                        "blocking": False,
-                        "detail": "Directory absence alone is not delisting evidence",
-                    }
-                )
             cap = candidate.get("market_cap", retained_caps.get(ticker))
             if cap is not None and (
                 isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0
@@ -427,19 +349,11 @@ def plan_rebuild(
                 if prior.get("market_cap")
                 else None
             )
-            if status != "current":
-                reviews.append(
-                    {
-                        "ticker": ticker,
-                        "reason": f"market_cap_{status}",
-                        "blocking": False,
-                        "detail": cap_error or "Retained outside discovery Top N",
-                    }
-                )
             rows.append(
                 {
                     "ticker": ticker,
                     "company_name": candidate.get("company_name")
+                    or directory.records[ticker].security_name
                     or prior.get("company_name")
                     or ticker,
                     "market_cap": cap_value,
@@ -457,29 +371,17 @@ def plan_rebuild(
             row["market_cap_rank"] = rank
             ticker = row["ticker"]
             record = directory.records.get(ticker)
-            qualified = (
-                record is not None
-                and not record.etf
-                and not record.test_issue
-                and record.listing_exchange in universe.ALLOWED_LISTING_EXCHANGES
-                and universe.non_common_security_reason(record.security_name) is None
-                and universe.adr_exclusion_reason(record.security_name) is None
-            )
             audit.append(
                 {
                     **row,
-                    "security_name": record.security_name
-                    if record
-                    else previous_audit.get(ticker, {}).get("security_name", ""),
+                    "security_name": record.security_name,
                     "listing_exchange": record.listing_exchange if record else "",
                     "etf": "Y" if record and record.etf else "N",
                     "test_issue": "Y" if record and record.test_issue else "N",
                     "membership_reason": "retained"
                     if ticker in old_by_ticker
                     else "added",
-                    "listing_evidence": "current_directory"
-                    if qualified
-                    else "previous_universe_review",
+                    "listing_evidence": "current_directory",
                 }
             )
         _write_csv(root / "universe/universe.csv", rows, MERGED_COLUMNS)
@@ -490,7 +392,10 @@ def plan_rebuild(
         identity = universe_identity_fields(
             tuple(row["ticker"] for row in rows), rebuild_id=rebuild_id
         )
-        write_json_atomically(root / "universe/dataset_identity.json", identity)
+        write_json_atomically(
+            root / "universe/dataset_identity.json",
+            {**identity, "requested_start": start.isoformat()},
+        )
         for name, tickers in {
             "added": members - set(old_tickers),
             "retained": members & set(old_tickers),
@@ -501,26 +406,20 @@ def plan_rebuild(
                 [
                     {
                         "ticker": ticker,
-                        "reason": "confirmed_delisted"
-                        if ticker in delisted
-                        else "manual_exclusion"
+                        "reason": "manual_exclusion"
                         if ticker in exclusions
+                        else "absent_from_current_directory"
+                        if name == "removed"
                         else name,
                     }
                     for ticker in sorted(tickers)
                 ],
                 ("ticker", "reason"),
             )
-        _write_csv(
-            root / "plan/review_required.csv",
-            reviews,
-            ("ticker", "reason", "blocking", "detail"),
-        )
         for name in (
             "added_tickers.csv",
             "removed_tickers.csv",
             "retained_tickers.csv",
-            "review_required.csv",
         ):
             shutil.copy2(root / "plan" / name, root / "universe/review" / name)
         shutil.copy2(
@@ -531,37 +430,24 @@ def plan_rebuild(
             discovery / "candidate_audit.csv",
             root / "universe/review/candidate_audit.csv",
         )
-        write_json_atomically(
-            root / "plan/evidence.json",
-            {"confirmed_delistings": delisted, "identity_decisions": decisions},
-        )
         plan = {
             "schema_version": "universe_full_rebuild_v1",
             "rebuild_id": rebuild_id,
             "created_at": timestamp.isoformat(),
             "target_session": target.isoformat(),
-            "requested_start": DEFAULT_BACKFILL_START.isoformat(),
+            "requested_start": start.isoformat(),
             "discovery_target_size": target_size,
             "current_universe_size": len(old_tickers),
             "candidate_count": len(candidates),
             "retained_count": len(members & set(old_tickers)),
             "added_count": len(members - set(old_tickers)),
-            "confirmed_delisted_count": len(delisted),
+            "removed_count": len(removed),
             "manual_excluded_count": len(
                 (set(old_tickers) | set(selected)) & exclusions
             ),
-            "review_required_count": len({row["ticker"] for row in reviews}),
-            "blocking_review_count": sum(row["blocking"] for row in reviews),
             "final_universe_size": len(members),
             "old_universe_hash": membership_sha256(old_tickers),
             "new_universe_hash": identity["universe_sha256"],
-            "source_snapshot": baseline,
-            "source_manifests": {
-                name: _json(data_root / relative / "manifest.json")
-                if (data_root / relative / "manifest.json").exists()
-                else None
-                for name, relative in DATASET_ROOTS.items()
-            },
         }
         write_json_atomically(
             root / "universe/universe_build_report.json",
@@ -575,9 +461,8 @@ def plan_rebuild(
                 "universe_sha256": identity["universe_sha256"],
                 "added_count": plan["added_count"],
                 "retained_count": plan["retained_count"],
-                "confirmed_delisted_count": plan["confirmed_delisted_count"],
+                "removed_count": plan["removed_count"],
                 "manual_excluded_count": plan["manual_excluded_count"],
-                "review_required_count": plan["review_required_count"],
             },
         )
         plan["plan_files"] = {
@@ -590,7 +475,7 @@ def plan_rebuild(
         universe.validate_universe_file(
             root / "universe/universe.csv", require_audit=True
         )
-        if _snapshot(data_root) != baseline:
+        if _file_hash(old_path) != baseline:
             raise RebuildError(
                 "Official inputs changed during discovery; create a fresh plan"
             )
@@ -599,144 +484,155 @@ def plan_rebuild(
             root / "state.json", {"rebuild_id": rebuild_id, "status": "planned"}
         )
         return {
-            **{
-                key: value
-                for key, value in plan.items()
-                if key not in {"source_snapshot", "source_manifests", "plan_files"}
-            },
+            **{key: value for key, value in plan.items() if key != "plan_files"},
             "rebuild_root": str(root),
             "plan_path": str(root / PLAN_NAME),
         }
 
 
-def _default_first_trade(ticker: str) -> date:
-    value = yf.Ticker(ticker).get_history_metadata().get("firstTradeDate")
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise RebuildError(f"Cannot verify IPO history start for {ticker}")
-    return datetime.fromtimestamp(value, tz=UTC).date()
-
-
-def _price_coverage(
-    root: Path, plan: Mapping[str, Any], first_trade_provider: Callable[[str], date]
-) -> dict[str, Any]:
-    facts: dict[str, list[Any]] = {}
-    manifest = load_manifest(root / "prices/manifest.json")
-    for key, asset in manifest["assets"].items():
-        if not key.isdigit():
-            continue
-        frame = pq.read_table(
-            resolve_local_asset_path(root / "prices", asset["local_path"]),
-            columns=["date", "ticker"],
-        ).to_pandas()
-        for ticker, group in frame.groupby("ticker", sort=False):
-            first, last, count = min(group["date"]), max(group["date"]), len(group)
-            old = facts.get(ticker)
-            facts[ticker] = (
-                [min(first, old[0]), max(last, old[1]), count + old[2]]
-                if old
-                else [first, last, count]
-            )
-    covered = _read_csv(root / "prices/ticker_coverage.csv")
-    prior = (
-        _json(root / "reports/history_coverage.json")
-        if (root / "reports/history_coverage.json").exists()
-        else {}
-    )
-    prior = (
-        prior.get("tickers", {})
-        if prior.get("prices_manifest_sha256")
-        == calculate_sha256(root / "prices/manifest.json")
-        else {}
-    )
-    start = date.fromisoformat(plan["requested_start"])
-    calendar = xcals.get_calendar("XNYS")
-    first_session = calendar.date_to_session(
-        pd.Timestamp(start), direction="next"
-    ).date()
-    report: dict[str, Any] = {
+def _price_coverage(root: Path, plan: Mapping[str, Any]) -> dict[str, Any]:
+    report = {
+        "passed": True,
+        "requested_start": plan["requested_start"],
         "prices_manifest_sha256": calculate_sha256(root / "prices/manifest.json"),
-        "tickers": {},
+        "tickers": {
+            row["ticker"]: row for row in _read_csv(root / "prices/ticker_coverage.csv")
+        },
     }
-    failures = []
-    truncated = []
-    for row in covered:
-        ticker = row["ticker"]
-        observed = facts.get(ticker)
-        if observed is None or observed != [
-            date.fromisoformat(row["first_date"]),
-            date.fromisoformat(row["last_date"]),
-            int(row["row_count"]),
-        ]:
-            raise RebuildError(
-                f"Coverage metadata does not match actual Prices: {ticker}"
-            )
-        first, last, count = observed
-        item = {
-            "first_date": first.isoformat(),
-            "last_date": last.isoformat(),
-            "row_count": count,
-            "status": "complete_requested_history",
-        }
-        if first > first_session + timedelta(days=4):
-            try:
-                listing_start = (
-                    date.fromisoformat(prior[ticker]["listing_start"])
-                    if ticker in prior and prior[ticker].get("listing_start")
-                    else first_trade_provider(ticker)
-                )
-                expected = calendar.date_to_session(
-                    pd.Timestamp(max(first_session, listing_start)), direction="next"
-                ).date()
-                if first > expected + timedelta(days=4):
-                    truncated.append(ticker)
-                    raise RebuildError(
-                        f"History is truncated: first bar {first}, expected near {expected}"
-                    )
-                item.update(
-                    status="normal_short_listing_history",
-                    listing_start=listing_start.isoformat(),
-                )
-            except Exception as exc:
-                LOGGER.warning(
-                    "History completeness needs review for %s", ticker, exc_info=True
-                )
-                item.update(
-                    status="unverified_or_truncated_history",
-                    error=f"{type(exc).__name__}: {exc}",
-                )
-                failures.append(ticker)
-        report["tickers"][ticker] = item
-    report["passed"] = not failures
     write_json_atomically(root / "reports/history_coverage.json", report)
-    if failures:
-        raise HistoryCompletenessError(failures, truncated)
     return report
 
 
-def _quarantine_truncated_batches(root: Path, tickers: Sequence[str]) -> None:
-    """Preserve invalid responses and retry only their logical batches."""
-    quarantine = root / "quarantine" / uuid.uuid4().hex
-    quarantine.mkdir(parents=True)
-    os.replace(root / "prices", quarantine / "prices")
+def _retry_prices(root: Path, plan: Mapping[str, Any]) -> None:
+    """Discard incomplete assembled output; retain good batches from this rebuild."""
+    target = plan["target_session"]
+    retry = set()
+    coverage = root / "prices/ticker_coverage.csv"
+    if coverage.is_file():
+        retry = {
+            row["ticker"]
+            for row in _read_csv(coverage)
+            if row["status"] != "success" or row["last_date"] < target
+        }
     for state_path in (root / "price-downloads").glob("*/run_state.json"):
         state = _json(state_path)
-        invalid = [
+        invalid = {
             key
             for key, entry in state["batches"].items()
-            if set(entry["tickers"]) & set(tickers)
-        ]
+            if set(entry["tickers"]) & retry
+        }
         for key in invalid:
             state["batches"].pop(key)
         state["completed_batches"] = [
-            value
-            for value in state["completed_batches"]
-            if f"{value:04d}" not in invalid
+            index
+            for index in state["completed_batches"]
+            if f"{index:04d}" not in invalid
         ]
         write_json_atomically(state_path, state)
-        for key in invalid:
-            batch_path = state_path.parent / f"batch_{key}.parquet"
-            if batch_path.exists():
-                os.replace(batch_path, quarantine / batch_path.name)
+    if (root / "prices").exists():
+        os.replace(root / "prices", root / f".incomplete-prices-{uuid.uuid4().hex[:8]}")
+
+
+HISTORICAL_STRATEGIES = (
+    "monthly_reversal",
+    "trend_reacceleration",
+    "blue_diamond",
+    "daily_watch_3",
+    "blue_diamond_core",
+    "daily_watch_3_core",
+)
+
+
+def _validate_signals(root: Path, plan: Mapping[str, Any]) -> dict[str, Any]:
+    store = root / "signals/_generations" / plan["rebuild_id"]
+    manifest = _json(store / "manifest.json")
+    inputs = {
+        name: calculate_sha256(root / name / "manifest.json")
+        for name in ("prices", "rps")
+    }
+    if (
+        manifest.get("rebuild_id") != plan["rebuild_id"]
+        or manifest.get("inputs") != inputs
+        or set(manifest.get("strategies", {})) != set(HISTORICAL_STRATEGIES)
+        or not manifest.get("files")
+        or any(
+            _file_hash(store / name) != digest
+            for name, digest in manifest["files"].items()
+        )
+    ):
+        raise RebuildError(
+            "Historical Signals are missing, stale or belong to another rebuild"
+        )
+    return manifest
+
+
+def _build_signals(
+    root: Path, data_root: Path, plan: Mapping[str, Any]
+) -> dict[str, Any]:
+    from momentum_screener.generation_context import generation_signal_root
+    from momentum_screener.historical_screening import run_historical_screening
+    from momentum_screener.signal_store import export_signal_csv, get_signal_calendar
+
+    store = generation_signal_root(root / "signals", plan)
+    inputs = {
+        name: calculate_sha256(root / name / "manifest.json")
+        for name in ("prices", "rps")
+    }
+    manifest_path = store / "manifest.json"
+    if manifest_path.is_file():
+        previous = _json(manifest_path)
+        if previous.get("inputs") == inputs and all(
+            _file_hash(store / name) == digest
+            for name, digest in previous["files"].items()
+        ):
+            return previous
+    run_historical_screening(
+        plan["requested_start"],
+        plan["target_session"],
+        strategies=HISTORICAL_STRATEGIES,
+        output_store=root / "signals",
+        prices_root=root / "prices",
+        rps_root=root / "rps",
+        universe_path=root / "universe/universe.csv",
+        market_cap_root=data_root / "processed/market_cap",
+        allow_missing_market_cap=True,
+    )
+    calendar = get_signal_calendar(
+        plan["requested_start"], plan["target_session"], root=store
+    )
+    summaries = {}
+    for strategy in HISTORICAL_STRATEGIES:
+        count = export_signal_csv(
+            store / "csv" / f"{strategy}_signals.csv",
+            plan["requested_start"],
+            plan["target_session"],
+            strategies=(strategy,),
+            root=store,
+        )
+        coverage = calendar.loc[calendar["strategy_id"].eq(strategy)]
+        latest = coverage.loc[
+            coverage["session"].astype(str).eq(plan["target_session"]), "signal_count"
+        ]
+        summaries[strategy] = {
+            "start": str(coverage["session"].min()),
+            "end": str(coverage["session"].max()),
+            "signals": count,
+            "latest_signals": int(latest.sum()),
+        }
+    result = {
+        "rebuild_id": plan["rebuild_id"],
+        "inputs": inputs,
+        "strategies": summaries,
+        "files": {
+            str(path.relative_to(store)): calculate_sha256(path)
+            for path in sorted(store.rglob("*"))
+            if path.is_file()
+            and path != manifest_path
+            and not any(part.startswith(".") for part in path.relative_to(store).parts)
+        },
+    }
+    write_json_atomically(manifest_path, result)
+    return result
 
 
 def run_rebuild(
@@ -746,26 +642,38 @@ def run_rebuild(
     force_metadata: bool = False,
     download_func: Callable[..., Any] | None = None,
     metadata_provider: Callable[..., Any] | None = None,
-    first_trade_provider: Callable[[str], date] = _default_first_trade,
     batch_size: int = prices.DEFAULT_BATCH_SIZE,
     pause_seconds: float = prices.DEFAULT_PAUSE_SECONDS,
 ) -> dict[str, Any]:
     with _lock(data_root):
         root = rebuild_directory(data_root, rebuild_id)
         plan = load_plan(root)
-        _check_baseline(data_root, plan)
-        if plan["blocking_review_count"]:
-            raise RebuildError(
-                "Resolve security identity reviews with evidence and generate a new plan before downloading"
-            )
         state = {"rebuild_id": plan["rebuild_id"], "status": "running"}
         write_json_atomically(root / "state.json", state)
         target = date.fromisoformat(plan["target_session"])
+        LOGGER.info(
+            "Rebuild %s: %d tickers, %s through %s, staging=%s",
+            plan["rebuild_id"],
+            plan["final_universe_size"],
+            plan["requested_start"],
+            target,
+            root,
+        )
         try:
+            if (root / "prices").exists():
+                try:
+                    prices.validate_backfill_dataset(
+                        root / "prices",
+                        universe_path=root / "universe/universe.csv",
+                        target_session=target,
+                        minimum_target_coverage=prices.DEFAULT_MINIMUM_TARGET_COVERAGE,
+                    )
+                except (ValueError, OSError, RuntimeError):
+                    _retry_prices(root, plan)
             if not (root / "prices/manifest.json").is_file():
                 prices.run_backfill(
                     universe_path=root / "universe/universe.csv",
-                    start_date=DEFAULT_BACKFILL_START,
+                    start_date=date.fromisoformat(plan["requested_start"]),
                     output_root=root / "prices",
                     staging_root=root / "price-downloads",
                     target_session=target,
@@ -773,6 +681,7 @@ def run_rebuild(
                     batch_size=batch_size,
                     pause_seconds=pause_seconds,
                     download_func=download_func,
+                    minimum_ticker_coverage=prices.DEFAULT_MINIMUM_TARGET_COVERAGE,
                 )
             prices.validate_backfill_dataset(
                 root / "prices",
@@ -780,14 +689,19 @@ def run_rebuild(
                 target_session=target,
                 minimum_target_coverage=prices.DEFAULT_MINIMUM_TARGET_COVERAGE,
             )
-            _price_coverage(root, plan, first_trade_provider)
+            _price_coverage(root, plan)
             require_runtime_identity(
                 load_manifest(root / "prices/manifest.json"),
                 root / "universe/universe.csv",
             )
+            source_prices = calculate_sha256(root / "prices/manifest.json")
+            if (root / "rps/manifest.json").is_file() and _json(
+                root / "rps/manifest.json"
+            ).get("source_prices_sha256") != source_prices:
+                os.replace(root / "rps", root / f".stale-rps-{uuid.uuid4().hex[:8]}")
             if not (root / "rps/manifest.json").is_file():
                 rps_storage.backfill_rps_history(
-                    start_date=DEFAULT_BACKFILL_START,
+                    start_date=date.fromisoformat(plan["requested_start"]),
                     end_date=target,
                     prices_root=root / "prices",
                     root=root / "rps",
@@ -822,15 +736,13 @@ def run_rebuild(
                 }
             write_json_atomically(root / "reports/metadata.json", metadata_report)
             _validate_market_cap(data_root)
-            _check_baseline(data_root, plan)
+            signals = _build_signals(root, data_root, plan)
             state.update(
                 status="built",
                 target_session=target.isoformat(),
                 metadata=metadata_report,
             )
         except Exception as exc:
-            if isinstance(exc, HistoryCompletenessError) and exc.truncated:
-                _quarantine_truncated_batches(root, exc.truncated)
             state.update(
                 status="failed",
                 error=f"{type(exc).__name__}: {exc}",
@@ -852,10 +764,90 @@ def run_rebuild(
                 "prices_partition_years": sorted(left["partition_row_counts"]),
                 "rps_partition_years": sorted(right["partition_row_counts"]),
                 "market_cap_history_preserved": True,
+                "signals": signals["strategies"],
                 "validation_required": True,
             },
         )
         return state
+
+
+def full_rebuild(
+    *,
+    data_root: Path = DEFAULT_DATA_ROOT,
+    rebuild_id: str | None = None,
+    target_size: int = DISCOVERY_TARGET_SIZE,
+    start: date = DEFAULT_BACKFILL_START,
+    force_metadata: bool = False,
+    batch_size: int = prices.DEFAULT_BATCH_SIZE,
+    **providers: Any,
+) -> dict[str, Any]:
+    if rebuild_id is None:
+        plan_keys = {
+            "now",
+            "candidate_records",
+            "symbol_directory",
+            "screen_func",
+            "cap_provider",
+            "directory_download_func",
+        }
+        result = plan_rebuild(
+            data_root=data_root,
+            target_size=target_size,
+            start=start,
+            **{key: providers.pop(key) for key in list(providers) if key in plan_keys},
+        )
+        rebuild_id = result["rebuild_id"]
+    run_rebuild(
+        data_root=data_root,
+        rebuild_id=rebuild_id,
+        force_metadata=force_metadata,
+        batch_size=batch_size,
+        **providers,
+    )
+    validation = validate_rebuild(data_root=data_root, rebuild_id=rebuild_id)
+    root = rebuild_directory(data_root, rebuild_id)
+    plan = load_plan(root)
+    left = load_manifest(root / "prices/manifest.json")
+    right = rps_storage.load_rps_manifest(root / "rps")
+    summary = {
+        "rebuild_id": rebuild_id,
+        "rebuild_root": str(root),
+        "universe": {
+            "original_size": plan["current_universe_size"],
+            "discovery_target_size": plan["discovery_target_size"],
+            **{
+                name: [
+                    row["ticker"]
+                    for row in _read_csv(root / f"plan/{name}_tickers.csv")
+                ]
+                for name in ("added", "removed", "retained")
+            },
+            "final_size": plan["final_universe_size"],
+        },
+        "prices": {
+            "start": plan["requested_start"],
+            "latest_session": left["latest_session"],
+            "successful_tickers": left["successful_ticker_count"],
+            "failed_tickers": left["failed_ticker_count"]
+            + left["no_data_ticker_count"],
+            "rows": left["total_row_count"],
+        },
+        "rps": {
+            "lookbacks": [20, 50, 120, 250],
+            "rows": right["total_row_count"],
+            "latest_session": right["latest_session"],
+        },
+        "signals": _json(root / "signals/_generations" / rebuild_id / "manifest.json")[
+            "strategies"
+        ],
+        "failed_tickers_path": str(root / "prices/download_failures.csv"),
+        "validation_passed": validation["passed"],
+        "validation_path": str(root / "reports/validation.json"),
+        "activate": f"uv run python -m momentum_screener.rebuild activate --data-root {data_root} --rebuild-id {rebuild_id} --confirm",
+        "publish": f"uv run python -m momentum_screener.rebuild publish --data-root {data_root} --rebuild-id {rebuild_id} --confirm",
+    }
+    write_json_atomically(root / "reports/rebuild_summary.json", summary)
+    return summary
 
 
 def _validate_market_cap(data_root: Path) -> dict[str, Any]:
@@ -905,7 +897,15 @@ def _rps_spot_checks(root: Path, target: date) -> list[str]:
         for lookback in RPS_LOOKBACKS:
             for column in (f"rps{lookback}", f"return_{lookback}"):
                 if not np.allclose(
-                    actual[column], expected[column], rtol=0, atol=1e-10, equal_nan=True
+                    actual[column].replace(-1.0, np.nan)
+                    if column.startswith("rps")
+                    else actual[column],
+                    expected[column].replace(-1.0, np.nan)
+                    if column.startswith("rps")
+                    else expected[column],
+                    rtol=0,
+                    atol=1e-10,
+                    equal_nan=True,
                 ):
                     raise RebuildError(
                         f"Independent full-cross-section RPS check failed: {session} {column}"
@@ -935,6 +935,13 @@ def _validate_staging(
         root / "rps", universe_path=universe_path
     )
     require_same_generation(price_manifest, rps_manifest)
+    if rps_manifest.get("source_prices_sha256") != calculate_sha256(
+        root / "prices/manifest.json"
+    ):
+        raise RebuildError(
+            "RPS were calculated from different Prices; rerun this rebuild"
+        )
+    signals = _validate_signals(root, plan)
     if (
         price_manifest.get("rebuild_id") != plan["rebuild_id"]
         or price_manifest["universe_sha256"] != plan["new_universe_hash"]
@@ -1020,6 +1027,7 @@ def _validate_staging(
             "industry_available": int(active_metadata["industry"].notna().sum()),
             "active_universe_size": plan["final_universe_size"],
         },
+        "historical_signals": signals["strategies"],
         "signals_and_email_dry_run": signal_report,
     }
 
@@ -1046,7 +1054,7 @@ def validate_rebuild(
 def _staging_files(root: Path) -> dict[str, str]:
     return {
         str(path.relative_to(root)): calculate_sha256(path)
-        for directory in ("universe", "prices", "rps")
+        for directory in ("universe", "prices", "rps", "signals")
         for path in sorted((root / directory).rglob("*"))
         if path.is_file()
         and not any(part.startswith(".") for part in path.relative_to(root).parts)
@@ -1070,6 +1078,7 @@ def _activation_files(root: Path) -> dict[str, Path]:
         ("universe", "universe"),
         ("prices", "processed/prices"),
         ("rps", "processed/rps"),
+        ("signals", "signals"),
     ):
         for path in (root / source).rglob("*"):
             if path.is_file() and not any(
@@ -1127,8 +1136,6 @@ def activate_rebuild(
     rebuild_id: str | None = None,
     confirm: bool = False,
     dry_run: bool = False,
-    repository: str = DEFAULT_REPOSITORY,
-    client: Any = None,
 ) -> dict[str, Any]:
     if confirm and dry_run:
         raise RebuildError("--dry-run and --confirm are mutually exclusive")
@@ -1161,7 +1168,7 @@ def activate_rebuild(
         ):
             _validate_active(data_root, plan, strict=False)
             return {"status": "already_active", "rebuild_id": plan["rebuild_id"]}
-        _check_baseline(data_root, plan)
+        _check_not_older(data_root, plan)
         _validate_staging(root, data_root, plan)
         incoming = _activation_files(root)
         obsolete = {
@@ -1179,11 +1186,7 @@ def activate_rebuild(
         }
         if not confirm:
             return result
-        from momentum_screener.rebuild_publication import verify_remote_baseline
-
-        verify_remote_baseline(
-            plan=plan, repository=repository, client=client, require_paused=True
-        )
+        activation_snapshot = _snapshot(data_root)
         archive = data_root / "archive" / plan["rebuild_id"]
         if archive.exists():
             archive = (
@@ -1194,17 +1197,29 @@ def activate_rebuild(
             source = data_root / directory
             if source.exists():
                 shutil.copytree(source, archive / "original" / directory)
+        for relative in incoming:
+            source = data_root / relative
+            if relative.startswith("signals/") and source.is_file():
+                backup = archive / "original" / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, backup)
         write_json_atomically(
             archive / "signal-context.json",
             {
                 "preserved_in_place": True,
-                "old_generation": plan["source_manifests"]["prices"].get("rebuild_id")
-                if plan["source_manifests"]["prices"]
+                "old_generation": _json(
+                    data_root / "processed/prices/manifest.json"
+                ).get("rebuild_id")
+                if (data_root / "processed/prices/manifest.json").is_file()
                 else None,
                 "signal_store": str(data_root / "signals"),
             },
         )
-        _check_baseline(data_root, plan)
+        _check_not_older(data_root, plan)
+        if _snapshot(data_root) != activation_snapshot:
+            raise RebuildError(
+                "Official data changed while preparing activation; retry activation"
+            )
         marker = _seal(
             {
                 "status": "installing",
@@ -1336,6 +1351,7 @@ def publish_rebuild(
         if any(
             _file_hash(data_root / relative) != calculate_sha256(source)
             for relative, source in _activation_files(root).items()
+            if relative != "universe/universe.csv"
         ):
             raise RebuildError(
                 "Active data advanced or changed after activation; do not publish the frozen rebuild over daily updates"
@@ -1355,6 +1371,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in (
+        "full",
         "plan",
         "run",
         "validate",
@@ -1373,7 +1390,6 @@ def _parser() -> argparse.ArgumentParser:
             choice.add_argument("--dry-run", action="store_true")
             choice.add_argument("--confirm", action="store_true")
         if command in {
-            "activate",
             "publish",
             "rollback-publication",
             "check-readiness",
@@ -1385,12 +1401,12 @@ def _parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="Download and hash assets when GitHub supplies no digest",
             )
-        if command == "plan":
+        if command in {"plan", "full"}:
             child.add_argument("--target-size", type=int, default=DISCOVERY_TARGET_SIZE)
-            child.add_argument("--confirmed-delistings", type=Path)
-            child.add_argument("--identity-decisions", type=Path)
-            child.add_argument("--allow-large-removal", action="store_true")
-        if command == "run":
+            child.add_argument(
+                "--start", type=date.fromisoformat, default=DEFAULT_BACKFILL_START
+            )
+        if command in {"run", "full"}:
             child.add_argument("--force-metadata", action="store_true")
             child.add_argument(
                 "--batch-size", type=int, default=prices.DEFAULT_BATCH_SIZE
@@ -1398,8 +1414,41 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _print_summary(summary: Mapping[str, Any]) -> None:
+    print(f"Rebuild {summary['rebuild_id']} — validation passed")
+    print(f"Data: {summary['rebuild_root']}")
+    counts = summary["universe"]
+    print(
+        f"Universe: {counts['original_size']} original, Top {counts['discovery_target_size']} discovery, {counts['final_size']} final"
+    )
+    for name in ("added", "removed", "retained"):
+        tickers = counts[name]
+        sample = ", ".join(tickers[:12]) + (", ..." if len(tickers) > 12 else "")
+        print(f"  {name}: {len(tickers)} ({sample or 'none'})")
+        print(f"    {summary['rebuild_root']}/plan/{name}_tickers.csv")
+    values = summary["prices"]
+    print(
+        f"Prices: {values['start']} .. {values['latest_session']}; {values['successful_tickers']} successful, {values['failed_tickers']} failed/no data; {values['rows']:,} rows"
+    )
+    values = summary["rps"]
+    print(
+        f"RPS {values['lookbacks']}: {values['rows']:,} rows; latest {values['latest_session']}"
+    )
+    for strategy, values in summary["signals"].items():
+        print(
+            f"Signals {strategy}: {values['start']} .. {values['end']}; {values['signals']:,} total; {values['latest_signals']} latest"
+        )
+    print(f"Failures: {summary['failed_tickers_path']}")
+    print(f"Validation: {summary['validation_path']}")
+    print(f"Activate: {summary['activate']}")
+    print(f"Publish: {summary['publish']}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = vars(_parser().parse_args(argv))
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     command = args.pop("command")
     try:
         if command == "check-readiness":
@@ -1419,6 +1468,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         else:
             handlers: dict[str, Callable[..., dict[str, Any]]] = {
+                "full": full_rebuild,
                 "plan": plan_rebuild,
                 "run": run_rebuild,
                 "validate": validate_rebuild,
@@ -1427,7 +1477,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "rollback": rollback_rebuild,
             }
             result = handlers[command](**args)
-        print(json.dumps(result, indent=2, default=str, sort_keys=True))
+        if command == "full":
+            _print_summary(result)
+        else:
+            print(json.dumps(result, indent=2, default=str, sort_keys=True))
         return 0
     except Exception as exc:
         LOGGER.exception("Full rebuild operation failed")

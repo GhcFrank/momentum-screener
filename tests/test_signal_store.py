@@ -181,6 +181,42 @@ def test_rerun_is_idempotent_and_changed_results_remove_old_matches(
     ].tolist() == [0]
 
 
+def test_empty_segment_preserves_string_diagnostics_and_can_remove_old_signals(
+    tmp_path: Path,
+) -> None:
+    first, second = date(2026, 9, 2), date(2026, 9, 3)
+    for strategy in ("blue_diamond", "daily_watch_3"):
+        root = tmp_path / strategy
+        rows, coverage = batch(strategy, {first: ("AAA",)})
+        rows["status"] = pd.Series(["ready"], dtype="str")
+        store.replace_signal_range({strategy: rows}, coverage, root=root)
+        original = store.read_strategy_signals(strategy, root=root)
+        path = root / strategy / "2026.parquet"
+        original_schema = pq.read_schema(path)
+
+        rows, coverage = batch(strategy, {second: ()})
+        rows["status"] = pd.Series(dtype="object")
+        store.replace_signal_range({strategy: rows}, coverage, root=root)
+
+        pd.testing.assert_frame_equal(
+            store.read_strategy_signals(strategy, root=root), original
+        )
+        assert pq.read_schema(path).equals(original_schema)
+        assert store.get_signal_calendar(first, second, root=root)[
+            "signal_count"
+        ].tolist() == [1, 0]
+
+        rows, coverage = batch(strategy, {first: ()})
+        rows["status"] = pd.Series(dtype="object")
+        store.replace_signal_range({strategy: rows}, coverage, root=root)
+
+        assert store.read_strategy_signals(strategy, root=root).empty
+        assert pq.read_table(path).num_rows == 0
+        assert store.get_signal_calendar(first, second, root=root)[
+            "signal_count"
+        ].tolist() == [0, 0]
+
+
 def test_replacement_preserves_other_years_strategies_and_replaces_version(
     tmp_path: Path,
 ) -> None:

@@ -101,6 +101,7 @@ _OTHER_EXCHANGE_NAMES = {
     "P": "NYSE Arca",
     "Z": "Cboe BZX",
     "V": "IEX",
+    "F": "Texas Stock Exchange",  # 新增
 }
 _LISTING_TO_YAHOO = {
     "NYSE": frozenset({"NYQ"}),
@@ -1467,7 +1468,7 @@ def validate_rebuilt_universe(
         if evidence.get("membership_reason") not in {"added", "retained"}:
             raise UniverseBuildError("Merged audit is missing a membership reason")
         if evidence.get("listing_evidence") == "current_directory":
-            if (
+            if evidence.get("membership_reason") == "added" and (
                 evidence.get("listing_exchange") not in ALLOWED_LISTING_EXCHANGES
                 or evidence.get("etf") != "N"
                 or evidence.get("test_issue") != "N"

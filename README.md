@@ -106,11 +106,14 @@ UI 点击 **Load Signals** 后，CSV 中的 `blue_diamond` 自动进入 Strategi
 
 ## Universe Full Rebuild
 
-每日 Actions 继续增量更新当前股票池；定期股票池变更通过手动 Full Rebuild 完成。最新 Top N
-候选（默认 2000）与旧股票池合并，只移除有证据确认退市或人工排除的股票，最终数量可超过 2000。
-重建在独立 staging 中重新下载 2016 年以来 Prices 并重算全部 RPS，共享新的 `rebuild_id`；
-MarketCap 历史和已有研究文件保留。只有显式确认才激活本地或替换远端 Release。
+最新 Top N 合格候选（默认 2000）与有效证券目录中仍存在的旧 ticker 合并，再移除手动排除项；最终数量可超过 2000。无需人工确认改名、转板或退市证明。
 
-暂停 Actions、冻结计划、续传、完整验收、Git/Release 切换、恢复及回滚命令见
-[Universe Full Rebuild 操作指南](docs/full-rebuild.md)。新历史排名使用最新股票池，存在
-survivorship bias，不是严格的 point-in-time backtest。
+```bash
+uv run python -m momentum_screener.rebuild full --target-size 2000
+# 失败续传，或继续已有 plan：
+uv run python -m momentum_screener.rebuild full --rebuild-id <rebuild_id>
+```
+
+在独立 staging 重新下载 2016 年以来全部可用 Prices、重算历史 RPS、批量生成四个策略及两个 core 版本的历史 Signals/streak，并更新 metadata、验收。可用 `--start` 修改起点。本地构建无需完整旧数据、连接 GitHub 或暂停 Actions，不覆盖正式数据、不发邮件。
+
+完成后显式 `activate --confirm` 切换本地；`publish --confirm` 才发布 Release。MarketCap、旧研究文件和邮件防重标记保留。结果检查、Git/Release 发布、daily 恢复及回滚步骤见 [操作指南](docs/full-rebuild.md)。历史排名使用当前股票池，接受 survivorship bias。

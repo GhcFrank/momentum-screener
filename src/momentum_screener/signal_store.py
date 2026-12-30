@@ -508,11 +508,15 @@ def replace_signal_range(
                     incoming[strategy_id]["session"].isin(sessions)
                 ]
                 retained = previous.loc[~previous["session"].isin(sessions)]
-                combined = (
-                    pd.concat([retained, new_rows], ignore_index=True)
-                    if not retained.empty
-                    else new_rows
-                )
+                if retained.empty:
+                    combined = new_rows
+                elif new_rows.empty:
+                    combined = retained
+                else:
+                    combined = pd.concat(
+                        [retained, new_rows],
+                        ignore_index=True,
+                    )
                 table = _normalize(combined, coverage=False)
                 yearly = combined_coverage.loc[
                     combined_coverage["strategy_id"].eq(strategy_id)

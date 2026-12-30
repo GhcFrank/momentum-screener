@@ -1946,9 +1946,18 @@ def validate_backfill_dataset(
     if len(set(coverage_tickers)) != len(coverage_tickers):
         raise DataValidationError("Ticker coverage contains duplicate tickers")
     for row in coverage_rows:
+        if (
+            row.get("status") in {"no_data", "failed"}
+            and float(manifest.get("minimum_ticker_coverage", 1.0)) < 1
+        ):
+            if int(row["row_count"]) != 0 or row["first_date"] or row["last_date"]:
+                raise DataValidationError(
+                    f"Invalid missing ticker coverage: {row['ticker']}"
+                )
+            continue
         if row.get("status") != "success":
             raise DataValidationError(
-                f"Ticker coverage is not strictly successful: {row.get('ticker')}"
+                f"Ticker coverage is not successful: {row.get('ticker')}"
             )
         try:
             first_date = date.fromisoformat(str(row.get("first_date", "")))
@@ -1973,8 +1982,14 @@ def validate_backfill_dataset(
         raise DataValidationError(
             f"Unable to read download failures {failures_path}: {exc}"
         ) from exc
-    if failures_header != FAILURE_COLUMNS or failures:
-        raise DataValidationError("Completed strict backfill has download failures")
+    unsuccessful = {
+        row["ticker"] for row in coverage_rows if row["status"] != "success"
+    }
+    if (
+        failures_header != FAILURE_COLUMNS
+        or {row["ticker"] for row in failures} != unsuccessful
+    ):
+        raise DataValidationError("Download failures disagree with ticker coverage")
 
     status_counts = {
         status: sum(row["status"] == status for row in coverage_rows)
@@ -1985,12 +2000,15 @@ def validate_backfill_dataset(
         "no_data": int(manifest["no_data_ticker_count"]),
         "failed": int(manifest["failed_ticker_count"]),
     }
-    if status_counts != expected_status_counts or status_counts != {
-        "success": len(tickers),
-        "no_data": 0,
-        "failed": 0,
-    }:
-        raise DataValidationError("Manifest and coverage status counts disagree")
+    minimum_success = float(manifest.get("minimum_ticker_coverage", 1.0))
+    if (
+        status_counts != expected_status_counts
+        or not 0 < minimum_success <= 1
+        or status_counts["success"] / len(tickers) < minimum_success
+    ):
+        raise DataValidationError(
+            "Manifest and coverage status counts disagree or coverage is insufficient"
+        )
 
     target_count = 0
     target_ratio: float | None = None
@@ -2118,6 +2136,7 @@ def run_backfill(
     timeout: float = DEFAULT_TIMEOUT,
     resume: bool = True,
     allow_no_data: bool = False,
+    minimum_ticker_coverage: float = 1.0,
     now: datetime | None = None,
     download_func: DownloadFunction | None = None,
     sleep_func: SleepFunction = time.sleep,
@@ -2127,6 +2146,8 @@ def run_backfill(
     """Run a resumable full-Universe backfill and safely publish the dataset."""
 
     _ensure_output_root_available(output_root)
+    if not 0 < minimum_ticker_coverage <= 1:
+        raise ValueError("minimum_ticker_coverage must be in (0, 1]")
     if start_date < DEFAULT_START:
         LOGGER.info("Using requested start date before the default: %s", start_date)
     end_exclusive = (
@@ -2233,15 +2254,24 @@ def run_backfill(
     )
     _write_json_atomically(staging_dir / "manifest.json", incomplete_manifest)
 
-    if status_counts["failed"]:
+    if status_counts["failed"] and minimum_ticker_coverage == 1:
         raise BackfillIncompleteError(
             f"Backfill has {status_counts['failed']} failed tickers; "
             f"reports and resumable data remain at {staging_dir}"
         )
-    if status_counts["no_data"] and not allow_no_data:
+    if status_counts["no_data"] and not allow_no_data and minimum_ticker_coverage == 1:
         raise BackfillIncompleteError(
             f"Backfill has {status_counts['no_data']} no_data tickers; "
             f"rerun with --allow-no-data to publish, or inspect {staging_dir}"
+        )
+
+    if not table.num_rows or (
+        not allow_no_data
+        and status_counts["success"] / len(tickers) < minimum_ticker_coverage
+    ):
+        raise BackfillIncompleteError(
+            f"Successful ticker coverage {status_counts['success']}/{len(tickers)} is below "
+            f"{minimum_ticker_coverage:.2%}; resumable data remain at {staging_dir}"
         )
 
     output_root.parent.mkdir(parents=True, exist_ok=True)
@@ -2277,6 +2307,7 @@ def run_backfill(
             fieldnames=FAILURE_COLUMNS,
             rows=failures,
         )
+        completed_manifest["minimum_ticker_coverage"] = minimum_ticker_coverage
         if partition_counts:
             completed_manifest = index_release_assets(temp_output, completed_manifest)
         _write_json_atomically(temp_output / "manifest.json", completed_manifest)
@@ -3134,10 +3165,6 @@ def run_update(
             f"Existing price manifest identity mismatch: {exc}"
         ) from exc
     dataset_start = _manifest_date(existing_manifest, "requested_start")
-    if dataset_start != DEFAULT_START:
-        raise PriceUpdateError(
-            f"Existing price manifest requested_start must be {DEFAULT_START}"
-        )
     actual_min = _manifest_date(existing_manifest, "actual_min_date")
     if actual_min < dataset_start:
         raise PriceUpdateError(

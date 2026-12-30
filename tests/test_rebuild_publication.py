@@ -241,9 +241,8 @@ def publication_case(tmp_path):
 def test_publication_preview_baseline_and_explicit_maintenance(publication_case):
     args = publication_case
     github = args["client"]
-    assert publication.verify_remote_baseline(
-        plan=args["plan"], repository=args["repository"], client=github
-    )["success"]
+    # Local source manifests need not exist or match the release being replaced.
+    local_baseline = args["plan"].pop("source_manifests")
     assert publication.publish_rebuild(**args)["dry_run"]
     assert github.writes == []
     assert not (args["rebuild_root"] / publication.JOURNAL_NAME).exists()
@@ -255,17 +254,15 @@ def test_publication_preview_baseline_and_explicit_maintenance(publication_case)
     with pytest.raises(publication.RebuildPublicationError, match="active daily"):
         publication.publish_rebuild(confirm=True, **args)
     github.active = False
-    baseline = args["plan"]["source_manifests"]["prices"]
+    baseline = local_baseline["prices"]
     changed = {
         **baseline,
         "latest_session": "2026-09-09",
         "actual_max_date": "2026-09-09",
     }
     github.put("marketData", "prices-manifest.json", json.dumps(changed).encode())
-    with pytest.raises(publication.RebuildPublicationError, match="baseline"):
-        publication.verify_remote_baseline(
-            plan=args["plan"], repository=args["repository"], client=github
-        )
+    with pytest.raises(publication.RebuildPublicationError, match="newer"):
+        publication.publish_rebuild(confirm=True, **args)
     assert github.writes == []
 
 
